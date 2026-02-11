@@ -1,0 +1,69 @@
+from sqlalchemy import Column, Integer, String, Float, DateTime
+from sqlalchemy.ext.declarative import declarative_base
+
+Base = declarative_base()
+
+class Entities(Base):
+    __tablename__ = 'entities'
+    
+    id = Column(Integer, primary_key=True)
+    customerId = Column(Integer)
+    customerName = Column(String)
+    networkId = Column(Integer)
+    networkName = Column(String)
+    networkType = Column(String)
+    siteId = Column(Integer)
+    siteName = Column(String)
+    siteType = Column(String)
+    siteCountry = Column(String)
+    siteCity = Column(String)
+    siteLatitude = Column(Float)
+    siteLongitude = Column(Float)
+    linkId = Column(Integer)
+    linkName = Column(String)
+    linkType = Column(String)
+    deviceId = Column(Integer)
+    deviceApi = Column(String)
+    deviceApiId = Column(Integer)
+    deviceSource = Column(String)
+    kpiId = Column(Integer)
+    kpiChannelNb = Column(Integer) 
+    kpiCategory = Column(String)
+    kpiSubtype1 = Column(String)
+    kpiSubtype2 = Column(String)
+    kpiSubtype3 = Column(String)
+    kpiSubtype4 = Column(String)
+    kpiUnit = Column(String)
+
+class KPIs(Base):
+    __tablename__ = 'kpis'
+    
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    kpiId = Column(Integer)
+    timestamp = Column(DateTime)
+    max = Column(Float)
+    min = Column(Float)
+    avg = Column(Float)
+    StandardDeviation = Column(Float)
+    totalRawEntries = Column(Integer)
+    linkId = Column(String)
+    deviceId = Column(String)
+
+
+class SiteGrades(Base):
+    __tablename__ = 'site_grades'
+    
+    id = Column(Integer, primary_key=True)
+    linkId = Column(Integer)
+    timestamp = Column(DateTime)
+    availability = Column(Float)
+    ibDegradation = Column(Float)
+    obDegradation = Column(Float)
+    ibInstability = Column(Float)
+    obInstability = Column(Float)
+    upTime = Column(Float)
+    status = Column(String)
+    performance = Column(Float)
+    congestion = Column(Float)
+    latency = Column(Float)
+    grade = Column(String)

@@ -1,0 +1,20 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Folders and subfolders
+data/
+logs/
+*.log
+
+# Configuration files
+.env
+venv/
+favicon.ico
+README.md
+
+# Python-specific
+*.pyc
+*.pyo
+*.pyd
