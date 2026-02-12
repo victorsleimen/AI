@@ -1,5 +1,5 @@
 from app.core.config import settings
-from conf.queries import site_grades_qry
+from app.core.queries import site_grades_qry
 from app.models.models import SiteGrades, Base
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker

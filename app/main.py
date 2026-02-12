@@ -23,6 +23,7 @@ from app.core.exceptions import BCAIException, handle_exception
 from app.core.database import DatabaseManager
 from app.services.scheduler import start_scheduler, shutdown_scheduler
 import time
+import os
 
 # Configure logger
 logger.add("logs/app.log", rotation="10 MB", level="INFO")
@@ -56,11 +57,26 @@ setup_default_alerts(db_manager)
 # Lifespan Event Handler
 # ============================================================================
 
+def clear_log_files():
+    """Clear log files on startup."""
+    log_files = ["logs/app.log", "logs/config.log"]
+    for log_file in log_files:
+        try:
+            if os.path.exists(log_file):
+                with open(log_file, 'w') as f:
+                    f.truncate(0)
+                logger.info(f"Cleared log file: {log_file}")
+        except Exception as e:
+            logger.warning(f"Failed to clear log file {log_file}: {str(e)}")
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Manage application startup and shutdown events."""
     # Startup
     logger.info(f"Starting {settings.app_name} application")
+    
+    # Clear log files on startup
+    clear_log_files()
     
     # Test database connection
     if db_manager.test_connection():

@@ -4,8 +4,12 @@ __pycache__/
 *$py.class
 
 # Folders and subfolders
-data/
 logs/
+build/
+dist/
+tests/
+wheels/
+*.egg-info
 *.log
 
 # Configuration files

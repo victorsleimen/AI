@@ -9,6 +9,9 @@ from app.core.exceptions import APIException, DatabaseException, handle_exceptio
 from typing import List, Dict, Any
 import time
 import requests
+from pymongo import MongoClient
+from datetime import datetime
+from urllib.parse import quote_plus
 
 # Initialize SQLAlchemy engine and session with connection pooling
 target_database_url = settings.target_database_url
@@ -37,6 +40,16 @@ rate_limiter = RateLimiter(
     max_calls=settings.api_max_calls_per_minute,
     period=60
 )
+
+
+# MongoDB Configuration
+MONGO_HOST = "162.19.122.71"
+MONGO_PORT = 8217
+MONGO_DB_NAME = "api_data_new"
+MONGO_USERNAME = "admin"
+MONGO_PASSWORD = "foWNONonwOFNIWO2846394859347"
+MONGO_AUTH_DB = "admin"
+MONGO_AUTH_MECHANISM = "SCRAM-SHA-1"
 
 
 class KPIsRateLimiter:
@@ -92,84 +105,97 @@ kpis_rate_limiter = KPIsRateLimiter(
 )
 
 
-def fetch_kpis_data(link_id: int) -> List[Dict[str, Any]]:
+def get_mongo_client() -> MongoClient:
     """
-    Fetch KPIs data from MongoDB API for a specific link ID with retries and timeouts.    
-    Args:
-        link_id: Link ID to fetch KPIs data for        
+    Create a MongoDB client connection.
+    
     Returns:
-        List of KPIs data records        
-    Raises:
-        APIException: If API request fails
+        MongoClient: Configured MongoDB client
+    """
+    mongo_uri = (
+        f"mongodb://{MONGO_USERNAME}:{quote_plus(MONGO_PASSWORD)}"
+        f"@{MONGO_HOST}:{MONGO_PORT}/{MONGO_DB_NAME}"
+        f"?authSource={MONGO_AUTH_DB}&authMechanism={MONGO_AUTH_MECHANISM}"
+    )
+    return MongoClient(mongo_uri)
+
+
+def fetch_kpis_data_from_mongo(link_id: int) -> List[Dict[str, Any]]:
+    """
+    Fetch KPIs data directly from MongoDB for a specific link ID.
+    
+    Args:
+        link_id: Link ID to fetch KPIs data for
+        
+    Returns:
+        List of KPIs data records
     """
     # Apply rate limiting
     kpis_rate_limiter.wait_if_needed()
     
-    # Build URL with parameters
-    url = (
-        f"{settings.kpis_api_url}"
-        f"?collectionName={settings.kpis_collection_name}"
-        f"&startDate={settings.start_date}"
-        f"&endDate={settings.end_date}"
-        f"&linkIds={link_id}"
-    )
-    
-    # Create session with SSL verification disabled for development
     try:
-        session = create_ssl_session(
-            timeout=settings.api_timeout,
-            max_retries=settings.api_max_retries
-        )
-    except Exception as e:
-        logger.error(f"Failed to create session: {str(e)}")
-        raise APIException(
-            message="Failed to create session",
-            original_exception=e
-        )
-    
-    try:
+        # Parse date strings
+        start_date = datetime.fromisoformat(settings.start_date.replace('Z', '+00:00'))
+        end_date = datetime.fromisoformat(settings.end_date.replace('Z', '+00:00'))
+        
+        # Connect to MongoDB
+        client = get_mongo_client()
+        db = client.get_database()
+        collection = db[settings.kpis_collection_name]
+        
         logger.info(f"Fetching KPIs data for link ID: {link_id}")
-        response = session.get(url)
-        response.raise_for_status()
-        kpis_data = response.json()
+        
+        # Build query - MongoDB uses api_connection_channel_id, not linkId
+        query = {
+            "api_connection_channel_id": link_id,
+            "timestamp": {
+                "$gte": start_date,
+                "$lte": end_date
+            }
+        }
+        
+        # Fetch documents from MongoDB
+        cursor = collection.find(query)
+        kpis_data = list(cursor)
+        
+        # Convert ObjectId and datetime to string for JSON serialization
+        for doc in kpis_data:
+            if "_id" in doc:
+                doc["_id"] = str(doc["_id"])
+            for key, value in doc.items():
+                if isinstance(value, datetime):
+                    doc[key] = value.isoformat()
+        
         logger.info(f"Retrieved {len(kpis_data)} KPIs records for link ID: {link_id}")
         
         # Record successful call
         kpis_rate_limiter.record_call()
         
+        client.close()
+        
         return kpis_data
         
-    except requests.exceptions.Timeout as e:
-        logger.error(f"Timeout fetching KPIs data for link ID {link_id}: {str(e)}")
+    except Exception as e:
+        logger.error(f"Error fetching KPIs data from MongoDB for link ID {link_id}: {str(e)}")
         raise APIException(
-            message=f"API request timed out for link ID {link_id}",
-            code=ErrorCode.API_TIMEOUT_ERROR,
-            original_exception=e
-        )
-    except requests.exceptions.HTTPError as e:
-        logger.error(f"HTTP error fetching KPIs data for link ID {link_id}: {str(e)}")
-        raise APIException(
-            message=f"HTTP error {response.status_code} for link ID {link_id}",
-            code=ErrorCode.API_RESPONSE_ERROR,
-            details={"status_code": response.status_code, "response": response.text},
-            original_exception=e
-        )
-    except requests.exceptions.RequestException as e:
-        logger.error(f"Request error fetching KPIs data for link ID {link_id}: {str(e)}")
-        raise APIException(
-            message=f"API request failed for link ID {link_id}",
+            message=f"Failed to fetch KPIs data for link ID {link_id}",
             code=ErrorCode.API_CONNECTION_ERROR,
             original_exception=e
         )
-    except ValueError as e:
-        logger.error(f"JSON decode error for link ID {link_id}: {str(e)}")
-        raise APIException(
-            message=f"Invalid JSON response for link ID {link_id}",
-            code=ErrorCode.API_RESPONSE_ERROR,
-            original_exception=e
-        )
-    finally:
-        session.close()
+
+
+def fetch_kpis_data(link_id: int) -> List[Dict[str, Any]]:
+    """
+    Fetch KPIs data from MongoDB for a specific link ID (wrapper for backward compatibility).
+    
+    Args:
+        link_id: Link ID to fetch KPIs data for        
+    Returns:
+        List of KPIs data records        
+    Raises:
+        APIException: If MongoDB request fails
+    """
+    return fetch_kpis_data_from_mongo(link_id)
 
 
 def prepare_kpis_records(kpis_data: List[Dict[str, Any]], link_id: int, device_id: int) -> List[Dict[str, Any]]:
@@ -264,7 +290,7 @@ def run_kpis_pipeline() -> Dict[str, Any]:
                     continue
                 
                 try:
-                    # Fetch KPIs data
+                    # Fetch KPIs data from MongoDB
                     kpis_data = fetch_kpis_data(link_id)
                     
                     if kpis_data:

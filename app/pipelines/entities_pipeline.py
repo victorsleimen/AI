@@ -1,5 +1,5 @@
 from app.core.config import settings
-from conf.queries import entities_qry
+from app.core.queries import entities_qry
 from app.models.models import Entities, Base
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
