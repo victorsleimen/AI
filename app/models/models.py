@@ -6,7 +6,7 @@ Base = declarative_base()
 class Entities(Base):
     __tablename__ = 'entities'
     
-    id = Column(Integer, primary_key=True)
+    id = Column(Integer, primary_key=True, autoincrement=True)
     customerId = Column(Integer)
     customerName = Column(String)
     networkId = Column(Integer)
@@ -38,22 +38,22 @@ class Entities(Base):
 class KPIs(Base):
     __tablename__ = 'kpis'
     
-    id = Column(Integer, primary_key=True, autoincrement=True)
-    kpiId = Column(Integer)
-    timestamp = Column(DateTime)
-    max = Column(Float)
-    min = Column(Float)
-    avg = Column(Float)
-    StandardDeviation = Column(Float)
-    totalRawEntries = Column(Integer)
-    linkId = Column(String)
-    deviceId = Column(String)
+    id = Column(Integer, primary_key=True, autoincrement=True)  # serial
+    kpiId = Column(Integer)  # integer
+    timestamp = Column(DateTime)  # timestamp
+    max = Column(Float)  # double precision
+    min = Column(Float)  # double precision
+    avg = Column(Float)  # double precision
+    StandardDeviation = Column(Float)  # double precision
+    totalRawEntries = Column(Integer)  # integer
+    linkId = Column(Integer)  # integer
+    deviceId = Column(Integer)  # integer
 
 
 class SiteGrades(Base):
     __tablename__ = 'site_grades'
     
-    id = Column(Integer, primary_key=True)
+    id = Column(Integer, primary_key=True, autoincrement=True)
     linkId = Column(Integer)
     timestamp = Column(DateTime)
     availability = Column(Float)

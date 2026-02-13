@@ -14,6 +14,7 @@ wheels/
 
 # Configuration files
 .env
+.vscode/
 venv/
 favicon.ico
 README.md
@@ -22,3 +23,16 @@ README.md
 *.pyc
 *.pyo
 *.pyd
+
+# SSL/TLS Certificates - NEVER commit certificate files!
+certs/*.crt
+certs/*.key
+certs/*.pem
+certs/*.p7b
+certs/*.p12
+certs/*.pfx
+certs/*.ca-bundle
+
+# Keep directory structure with .gitkeep
+!certs/.gitkeep
+!certs/README.md

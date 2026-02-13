@@ -29,6 +29,31 @@ class Settings(BaseSettings):
     api_timeout: int = 30
     api_max_retries: int = 3
     api_max_calls_per_minute: int = 8
+    api_retry_delay: float = 1.0  # Base delay between retries (exponential backoff)
+    api_retry_multiplier: float = 2.0  # Multiplier for exponential backoff
+    
+    # API Authentication
+    api_token: Optional[str] = None  # Bearer token for API authentication
+    
+    # SSL/TLS configuration
+    ssl_verify: bool = True
+    ssl_cert_path: Optional[str] = None
+    ssl_key_path: Optional[str] = None
+    ssl_ca_bundle_path: Optional[str] = None
+    
+    # Rate limiting configuration
+    rate_limit_enabled: bool = True
+    rate_limit_per_second: float = 0.5  # Max requests per second (8 per minute = ~0.133 per second)
+    rate_limit_burst: int = 3  # Allow burst of up to 3 requests
+    
+    # MongoDB configuration (kept for backward compatibility, but not used in API mode)
+    mongo_host: Optional[str] = None
+    mongo_port: int = 8217
+    mongo_db_name: Optional[str] = None
+    mongo_username: Optional[str] = None
+    mongo_password: Optional[str] = None
+    mongo_auth_db: str = "admin"
+    mongo_auth_mechanism: str = "SCRAM-SHA-1"
 
     # Database pool configuration
     db_pool_size: int = 5

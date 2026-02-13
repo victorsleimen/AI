@@ -1,17 +1,39 @@
-from app.core.config import settings
-from app.models.models import Entities, KPIs, Base
-from sqlalchemy import create_engine
+"""
+KPIs Pipeline Module
+
+This module handles the extraction of KPI data from the KPIs API endpoint
+and insertion into PostgreSQL (kpis table).
+
+Flow:
+1. Get list of unique link_ids from entities table
+2. For each link_id, fetch KPIs from API endpoint
+3. Store KPIs records in PostgreSQL kpis table
+
+Features:
+- Rate limiting with token bucket algorithm
+- Exponential backoff retry logic
+- Connection pooling for HTTP requests
+- Deduplication using upsert logic
+- Database indexes for query optimization
+- Batch processing for large data volumes
+- Production-ready error handling
+"""
+
+import httpx
+import asyncio
+import time
+from typing import List, Dict, Any, Optional
+from datetime import datetime
+from contextlib import asynccontextmanager
+
+from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 from loguru import logger
-from app.core.security import create_ssl_session, RateLimiter
+
+from app.core.config import settings
+from app.models.models import Entities, KPIs, Base
 from app.core.database import DatabaseManager
-from app.core.exceptions import APIException, DatabaseException, handle_exception, ErrorCode
-from typing import List, Dict, Any
-import time
-import requests
-from pymongo import MongoClient
-from datetime import datetime
-from urllib.parse import quote_plus
+from app.core.exceptions import APIException, DatabaseException, ErrorCode
 
 # Initialize SQLAlchemy engine and session with connection pooling
 target_database_url = settings.target_database_url
@@ -35,201 +57,532 @@ db_manager = DatabaseManager(
     pool_pre_ping=settings.db_pool_pre_ping
 )
 
-# Initialize rate limiter
-rate_limiter = RateLimiter(
-    max_calls=settings.api_max_calls_per_minute,
-    period=60
-)
 
-
-# MongoDB Configuration
-MONGO_HOST = "162.19.122.71"
-MONGO_PORT = 8217
-MONGO_DB_NAME = "api_data_new"
-MONGO_USERNAME = "admin"
-MONGO_PASSWORD = "foWNONonwOFNIWO2846394859347"
-MONGO_AUTH_DB = "admin"
-MONGO_AUTH_MECHANISM = "SCRAM-SHA-1"
-
-
-class KPIsRateLimiter:
+class RateLimiter:
     """
-    Thread-safe rate limiter for KPIs API calls.
-    Uses a sliding window approach for accurate rate limiting.
+    Token bucket rate limiter for API calls.
+    
+    Implements a token bucket algorithm to control the rate of API requests.
+    Allows for burst requests up to a maximum capacity.
     """
     
-    def __init__(self, max_calls: int, period: int):
-        """
-        Initialize rate limiter.        
-        Args:
-            max_calls: Maximum number of calls allowed
-            period: Time period in seconds
-        """
-        self.max_calls = max_calls
-        self.period = period
-        self.calls: List[float] = []
-        self._lock = None  # For thread safety (can use threading.Lock if needed)
+    def __init__(
+        self,
+        rate_per_second: float = 0.133,  # ~8 calls per minute
+        burst_capacity: int = 3
+    ):
+        self.rate_per_second = rate_per_second
+        self.burst_capacity = burst_capacity
+        self.tokens = burst_capacity
+        self.last_update = time.monotonic()
+        self._lock = asyncio.Lock()
     
-    def wait_if_needed(self) -> None:
+    async def acquire(self) -> None:
         """
-        Wait if rate limit has been reached.
+        Acquire a token from the bucket, waiting if necessary.
+        Uses async locking for thread safety.
         """
-        current_time = time.time()
-        
-        # Remove old calls outside the time window
-        self.calls = [call_time for call_time in self.calls if current_time - call_time < self.period]
-        
-        # Check if limit reached
-        if len(self.calls) >= self.max_calls:
-            # Calculate wait time
-            oldest_call = self.calls[0]
-            wait_time = self.period - (current_time - oldest_call)
+        async with self._lock:
+            now = time.monotonic()
+            elapsed = now - self.last_update
             
-            if wait_time > 0:
-                logger.info(f"Rate limit reached. Waiting {wait_time:.2f} seconds before next API call.")
-                time.sleep(wait_time)
-                
-                # Clean up calls after waiting
-                current_time = time.time()
-                self.calls = [call_time for call_time in self.calls if current_time - call_time < self.period]
-    
-    def record_call(self) -> None:
-        """Record a successful API call."""
-        self.calls.append(time.time())
+            # Add tokens based on elapsed time
+            self.tokens = min(
+                self.burst_capacity,
+                self.tokens + elapsed * self.rate_per_second
+            )
+            self.last_update = now
+            
+            if self.tokens < 1:
+                # Calculate wait time
+                wait_time = (1 - self.tokens) / self.rate_per_second
+                logger.debug(f"Rate limiter: waiting {wait_time:.2f}s")
+                await asyncio.sleep(wait_time)
+                self.tokens = 0
+            else:
+                self.tokens -= 1
 
 
-# Create rate limiter instance
-kpis_rate_limiter = KPIsRateLimiter(
-    max_calls=settings.api_max_calls_per_minute,
-    period=60
-)
-
-
-def get_mongo_client() -> MongoClient:
+class KPIsAPIClient:
     """
-    Create a MongoDB client connection.
+    HTTP client for fetching KPI data from the API endpoint.
     
-    Returns:
-        MongoClient: Configured MongoDB client
+    Features:
+    - Connection pooling with httpx
+    - Rate limiting
+    - Exponential backoff retry logic
+    - SSL/TLS support
     """
-    mongo_uri = (
-        f"mongodb://{MONGO_USERNAME}:{quote_plus(MONGO_PASSWORD)}"
-        f"@{MONGO_HOST}:{MONGO_PORT}/{MONGO_DB_NAME}"
-        f"?authSource={MONGO_AUTH_DB}&authMechanism={MONGO_AUTH_MECHANISM}"
-    )
-    return MongoClient(mongo_uri)
-
-
-def fetch_kpis_data_from_mongo(link_id: int) -> List[Dict[str, Any]]:
-    """
-    Fetch KPIs data directly from MongoDB for a specific link ID.
     
-    Args:
-        link_id: Link ID to fetch KPIs data for
+    def __init__(self):
+        self.base_url = settings.kpis_api_url
+        self.timeout = settings.api_timeout
+        self.max_retries = settings.api_max_retries
+        self.retry_delay = settings.api_retry_delay
+        self.retry_multiplier = settings.api_retry_multiplier
+        self.api_token = settings.api_token
         
-    Returns:
-        List of KPIs data records
-    """
-    # Apply rate limiting
-    kpis_rate_limiter.wait_if_needed()
+        # Initialize rate limiter
+        self.rate_limiter = RateLimiter(
+            rate_per_second=settings.rate_limit_per_second,
+            burst_capacity=settings.rate_limit_burst
+        )
+        
+        # SSL configuration
+        self.verify_ssl = settings.ssl_verify
+        self.ssl_ca_bundle_path = settings.ssl_ca_bundle_path
+        
+        # HTTP client will be created per session
+        self._client: Optional[httpx.AsyncClient] = None
     
-    try:
-        # Parse date strings
-        start_date = datetime.fromisoformat(settings.start_date.replace('Z', '+00:00'))
-        end_date = datetime.fromisoformat(settings.end_date.replace('Z', '+00:00'))
+    async def __aenter__(self):
+        """Async context manager entry."""
+        # Configure SSL verification
+        verify_ssl = self.verify_ssl
+        if verify_ssl and self.ssl_ca_bundle_path:
+            # Use custom CA bundle if provided
+            import os
+            ca_path = self.ssl_ca_bundle_path
+            if os.path.exists(ca_path):
+                verify_ssl = ca_path
+                logger.debug(f"Using custom CA bundle: {ca_path}")
+            else:
+                logger.warning(f"CA bundle not found at {ca_path}, using default verification")
         
-        # Connect to MongoDB
-        client = get_mongo_client()
-        db = client.get_database()
-        collection = db[settings.kpis_collection_name]
+        # Configure headers
+        headers = {}
+        if self.api_token:
+            headers["Authorization"] = f"Bearer {self.api_token}"
+            logger.debug("API token configured for authentication")
         
-        logger.info(f"Fetching KPIs data for link ID: {link_id}")
+        self._client = httpx.AsyncClient(
+            timeout=httpx.Timeout(self.timeout),
+            verify=verify_ssl,
+            headers=headers,
+            limits=httpx.Limits(
+                max_keepalive_connections=5,
+                max_connections=10,
+                keepalive_expiry=30.0
+            )
+        )
+        return self
+    
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        """Async context manager exit."""
+        if self._client:
+            await self._client.aclose()
+    
+    def _build_url(
+        self,
+        link_id: int,
+        start_date: str,
+        end_date: str,
+        collection_name: str = "1hour"
+    ) -> str:
+        """
+        Build the API URL with query parameters.
         
-        # Build query - MongoDB uses api_connection_channel_id, not linkId
-        query = {
-            "api_connection_channel_id": link_id,
-            "timestamp": {
-                "$gte": start_date,
-                "$lte": end_date
-            }
+        Args:
+            link_id: Link ID to fetch KPIs for
+            start_date: Start date in ISO format
+            end_date: End date in ISO format
+            collection_name: MongoDB collection name
+            
+        Returns:
+            Complete URL with query parameters
+        """
+        params = {
+            "collectionName": collection_name,
+            "startDate": start_date,
+            "endDate": end_date,
+            "linkIds": link_id
         }
         
-        # Fetch documents from MongoDB
-        cursor = collection.find(query)
-        kpis_data = list(cursor)
+        query_string = "&".join(f"{k}={v}" for k, v in params.items())
+        return f"{self.base_url}?{query_string}"
+    
+    async def fetch_kpis_for_link(
+        self,
+        link_id: int,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        """
+        Fetch KPI data for a specific link ID with retry logic.
         
-        # Convert ObjectId and datetime to string for JSON serialization
-        for doc in kpis_data:
-            if "_id" in doc:
-                doc["_id"] = str(doc["_id"])
-            for key, value in doc.items():
-                if isinstance(value, datetime):
-                    doc[key] = value.isoformat()
+        Args:
+            link_id: Link ID to fetch KPIs for
+            start_date: Start date (defaults to settings)
+            end_date: End date (defaults to settings)
+            
+        Returns:
+            List of KPI data records
+            
+        Raises:
+            APIException: If all retries fail
+        """
+        if not self._client:
+            raise APIException(
+                message="HTTP client not initialized. Use async context manager.",
+                code=ErrorCode.API_CONNECTION_ERROR
+            )
         
-        logger.info(f"Retrieved {len(kpis_data)} KPIs records for link ID: {link_id}")
+        # Use configured dates if not provided
+        start_date = start_date or settings.start_date
+        end_date = end_date or settings.end_date
         
-        # Record successful call
-        kpis_rate_limiter.record_call()
+        url = self._build_url(link_id, start_date, end_date)
         
-        client.close()
+        # Apply rate limiting
+        if settings.rate_limit_enabled:
+            await self.rate_limiter.acquire()
         
-        return kpis_data
+        last_exception = None
+        current_delay = self.retry_delay
         
-    except Exception as e:
-        logger.error(f"Error fetching KPIs data from MongoDB for link ID {link_id}: {str(e)}")
+        for attempt in range(self.max_retries + 1):
+            try:
+                logger.debug(f"Fetching KPIs for link_id={link_id}, attempt {attempt + 1}")
+                
+                response = await self._client.get(url)
+                response.raise_for_status()
+                
+                data = response.json()
+                
+                # Handle different response formats
+                if isinstance(data, list):
+                    kpis_data = data
+                elif isinstance(data, dict):
+                    # Try common response wrapper patterns
+                    kpis_data = data.get('data', data.get('results', data.get('kpis', [data])))
+                else:
+                    kpis_data = []
+                
+                logger.info(f"Retrieved {len(kpis_data)} KPI records for link_id={link_id}")
+                return kpis_data
+                
+            except httpx.HTTPStatusError as e:
+                last_exception = e
+                status_code = e.response.status_code
+                
+                # Don't retry on client errors (4xx) except 429 (rate limit)
+                if 400 <= status_code < 500 and status_code != 429:
+                    logger.error(f"Client error {status_code} for link_id={link_id}: {e}")
+                    raise APIException(
+                        message=f"API returned client error {status_code}",
+                        code=ErrorCode.API_CONNECTION_ERROR,
+                        original_exception=e
+                    )
+                
+                logger.warning(
+                    f"HTTP error {status_code} for link_id={link_id}, "
+                    f"attempt {attempt + 1}/{self.max_retries + 1}"
+                )
+                
+            except httpx.TimeoutException as e:
+                last_exception = e
+                logger.warning(
+                    f"Timeout for link_id={link_id}, "
+                    f"attempt {attempt + 1}/{self.max_retries + 1}"
+                )
+                
+            except httpx.RequestError as e:
+                last_exception = e
+                logger.warning(
+                    f"Request error for link_id={link_id}: {e}, "
+                    f"attempt {attempt + 1}/{self.max_retries + 1}"
+                )
+            
+            # Wait before retry (exponential backoff)
+            if attempt < self.max_retries:
+                logger.debug(f"Retrying in {current_delay:.2f}s...")
+                await asyncio.sleep(current_delay)
+                current_delay *= self.retry_multiplier
+        
+        # All retries exhausted
+        logger.error(f"All retries exhausted for link_id={link_id}")
         raise APIException(
-            message=f"Failed to fetch KPIs data for link ID {link_id}",
+            message=f"Failed to fetch KPIs for link_id={link_id} after {self.max_retries + 1} attempts",
             code=ErrorCode.API_CONNECTION_ERROR,
-            original_exception=e
+            original_exception=last_exception
         )
 
 
-def fetch_kpis_data(link_id: int) -> List[Dict[str, Any]]:
+def prepare_kpis_records(
+    kpis_data: List[Dict[str, Any]],
+    link_id: int,
+    device_id: Optional[int] = None,
+    kpi_id: Optional[int] = None
+) -> List[Dict[str, Any]]:
     """
-    Fetch KPIs data from MongoDB for a specific link ID (wrapper for backward compatibility).
+    Prepare KPIs records for bulk insertion.
     
     Args:
-        link_id: Link ID to fetch KPIs data for        
-    Returns:
-        List of KPIs data records        
-    Raises:
-        APIException: If MongoDB request fails
-    """
-    return fetch_kpis_data_from_mongo(link_id)
-
-
-def prepare_kpis_records(kpis_data: List[Dict[str, Any]], link_id: int, device_id: int) -> List[Dict[str, Any]]:
-    """
-    Prepare KPIs records for bulk insertion.    
-    Args:
         kpis_data: Raw KPIs data from API
-        link_id: Link ID
-        device_id: Device ID        
+        link_id: Link ID from entities table
+        device_id: Device ID (optional, extracted from data if not provided)
+        kpi_id: KPI ID (optional, extracted from data if not provided)
+        
     Returns:
         List of prepared KPIs records
     """
     records = []
     
+    def safe_float(value, default=None):
+        if value is None:
+            return default
+        try:
+            return float(value)
+        except (ValueError, TypeError):
+            return default
+    
+    def safe_int(value, default=None):
+        if value is None:
+            return default
+        try:
+            return int(value)
+        except (ValueError, TypeError):
+            return default
+    
     for kpi in kpis_data:
+        # Extract timestamp - handle various formats
+        timestamp = kpi.get('timestamp') or kpi.get('Timestamp') or kpi.get('date')
+        if isinstance(timestamp, str):
+            try:
+                timestamp = datetime.fromisoformat(timestamp.replace('Z', '+00:00'))
+            except ValueError:
+                logger.warning(f"Invalid timestamp format: {timestamp}")
+                continue
+        elif isinstance(timestamp, (int, float)):
+            # Unix timestamp
+            try:
+                timestamp = datetime.fromtimestamp(timestamp)
+            except (ValueError, OSError):
+                logger.warning(f"Invalid Unix timestamp: {timestamp}")
+                continue
+        
+        if timestamp is None:
+            logger.warning(f"Missing timestamp in KPI record, skipping")
+            continue
+        
+        # Extract IDs from data if not provided
+        record_link_id = kpi.get('linkId') or kpi.get('link_id') or link_id
+        record_device_id = kpi.get('deviceId') or kpi.get('device_id') or device_id
+        record_kpi_id = kpi.get('kpiId') or kpi.get('kpi_id') or kpi_id
+        
         record = {
-            'kpiId': kpi.get('apiConnectionChannelId'),
-            'timestamp': kpi.get('timestamp'),
-            'max': kpi.get('max'),
-            'min': kpi.get('min'),
-            'avg': kpi.get('avg'),
-            'StandardDeviation': kpi.get('StandardDeviation'),
-            'totalRawEntries': kpi.get('totalRawEntries'),
-            'linkId': str(link_id),
-            'deviceId': str(device_id)
+            'kpiId': safe_int(record_kpi_id),
+            'timestamp': timestamp,
+            'max': safe_float(kpi.get('max') or kpi.get('Max')),
+            'min': safe_float(kpi.get('min') or kpi.get('Min')),
+            'avg': safe_float(kpi.get('avg') or kpi.get('Avg') or kpi.get('average')),
+            'StandardDeviation': safe_float(
+                kpi.get('StandardDeviation') or 
+                kpi.get('standardDeviation') or 
+                kpi.get('std_dev')
+            ),
+            'totalRawEntries': safe_int(
+                kpi.get('totalRawEntries') or 
+                kpi.get('total_raw_entries') or
+                kpi.get('count')
+            ),
+            'linkId': str(record_link_id),
+            'deviceId': str(record_device_id) if record_device_id else None
         }
+        
+        # Validate required fields
+        if record['kpiId'] is None:
+            logger.warning(f"Skipping record with missing kpiId")
+            continue
+        
         records.append(record)
     
     return records
 
 
-def run_kpis_pipeline() -> Dict[str, Any]:
+def create_kpis_indexes():
     """
-    Run the KPIs data pipeline with proper error handling and transaction management.    
+    Create database indexes for the kpis table to optimize queries.
+    Handles VARCHAR column types.
+    """
+    indexes = [
+        # Index for link-based queries
+        "CREATE INDEX IF NOT EXISTS idx_kpis_link_id ON kpis (\"linkId\")",
+        # Index for timestamp-based queries
+        "CREATE INDEX IF NOT EXISTS idx_kpis_timestamp ON kpis (\"timestamp\")",
+        # Index for device-based queries
+        "CREATE INDEX IF NOT EXISTS idx_kpis_device_id ON kpis (\"deviceId\")",
+        # Composite index for common query patterns
+        "CREATE INDEX IF NOT EXISTS idx_kpis_link_timestamp ON kpis (\"linkId\", \"timestamp\")",
+        "CREATE INDEX IF NOT EXISTS idx_kpis_device_timestamp ON kpis (\"deviceId\", \"timestamp\")"
+    ]
+    
+    with db_manager.get_session() as session:
+        for index_sql in indexes:
+            try:
+                session.execute(text(index_sql))
+                session.commit()
+                logger.debug(f"Created index: {index_sql.split('INDEX')[1].split('ON')[0].strip()}")
+            except Exception as e:
+                logger.debug(f"Index creation note: {str(e)}")
+        
+        # Try to create unique index for deduplication
+        try:
+            unique_index_sql = """CREATE UNIQUE INDEX IF NOT EXISTS idx_kpis_unique 
+                                  ON kpis ("kpiId", "timestamp", "deviceId")"""
+            session.execute(text(unique_index_sql))
+            session.commit()
+            logger.info("Created unique index for deduplication")
+        except Exception as e:
+            logger.debug(f"Unique index creation note: {str(e)}")
+    
+    logger.info("Database indexes created/verified")
+
+
+def bulk_upsert_kpis(records: List[Dict[str, Any]], batch_size: int = 1000) -> int:
+    """
+    Perform bulk upsert (insert or update) operation with batching.
+    This prevents duplicate records by using ON CONFLICT logic.
+    
+    Args:
+        records: List of KPI records to upsert
+        batch_size: Number of records to process per batch
+        
+    Returns:
+        Number of records processed
+    """
+    if not records:
+        logger.warning("No records provided for upsert")
+        return 0
+    
+    total_processed = 0
+    
+    with db_manager.get_session() as session:
+        for i in range(0, len(records), batch_size):
+            batch = records[i:i + batch_size]
+            
+            try:
+                # Use raw SQL for upsert to handle VARCHAR columns properly
+                for record in batch:
+                    # Try with unique constraint first
+                    upsert_sql = text("""
+                        INSERT INTO kpis ("kpiId", "timestamp", "max", "min", "avg", "StandardDeviation", "totalRawEntries", "linkId", "deviceId")
+                        VALUES (:kpiId, :timestamp, :max, :min, :avg, :StandardDeviation, :totalRawEntries, :linkId, :deviceId)
+                        ON CONFLICT ON CONSTRAINT idx_kpis_unique 
+                        DO UPDATE SET
+                            "max" = EXCLUDED."max",
+                            "min" = EXCLUDED."min",
+                            "avg" = EXCLUDED."avg",
+                            "StandardDeviation" = EXCLUDED."StandardDeviation",
+                            "totalRawEntries" = EXCLUDED."totalRawEntries",
+                            "linkId" = EXCLUDED."linkId"
+                    """)
+                    session.execute(upsert_sql, record)
+                
+                session.commit()
+                total_processed += len(batch)
+                logger.debug(f"Upserted batch {i//batch_size + 1}: {len(batch)} records")
+                
+            except Exception as e:
+                session.rollback()
+                logger.warning(f"Batch upsert failed, trying individual records: {str(e)}")
+                
+                # Try individual inserts for this batch
+                for record in batch:
+                    try:
+                        upsert_sql = text("""
+                            INSERT INTO kpis ("kpiId", "timestamp", "max", "min", "avg", "StandardDeviation", "totalRawEntries", "linkId", "deviceId")
+                            VALUES (:kpiId, :timestamp, :max, :min, :avg, :StandardDeviation, :totalRawEntries, :linkId, :deviceId)
+                            ON CONFLICT ON CONSTRAINT idx_kpis_unique 
+                            DO UPDATE SET
+                                "max" = EXCLUDED."max",
+                                "min" = EXCLUDED."min",
+                                "avg" = EXCLUDED."avg",
+                                "StandardDeviation" = EXCLUDED."StandardDeviation",
+                                "totalRawEntries" = EXCLUDED."totalRawEntries",
+                                "linkId" = EXCLUDED."linkId"
+                        """)
+                        session.execute(upsert_sql, record)
+                        session.commit()
+                        total_processed += 1
+                    except Exception as inner_e:
+                        if "constraint" in str(inner_e).lower() or "idx_kpis_unique" in str(inner_e).lower():
+                            try:
+                                insert_sql = text("""
+                                    INSERT INTO kpis ("kpiId", "timestamp", "max", "min", "avg", "StandardDeviation", "totalRawEntries", "linkId", "deviceId")
+                                    VALUES (:kpiId, :timestamp, :max, :min, :avg, :StandardDeviation, :totalRawEntries, :linkId, :deviceId)
+                                    ON CONFLICT DO NOTHING
+                                """)
+                                session.execute(insert_sql, record)
+                                session.commit()
+                                total_processed += 1
+                            except Exception as fallback_e:
+                                logger.warning(f"Failed to insert record: {record}, error: {str(fallback_e)}")
+                                session.rollback()
+                        else:
+                            logger.warning(f"Failed to upsert record: {record}, error: {str(inner_e)}")
+                            session.rollback()
+    
+    logger.info(f"Bulk upsert completed: {total_processed} records processed")
+    return total_processed
+
+
+async def fetch_all_kpis_concurrent(
+    link_ids: List[int],
+    max_concurrent: int = 5
+) -> Dict[int, List[Dict[str, Any]]]:
+    """
+    Fetch KPIs for multiple link IDs concurrently with rate limiting.
+    
+    Args:
+        link_ids: List of link IDs to fetch
+        max_concurrent: Maximum concurrent requests
+        
+    Returns:
+        Dictionary mapping link_id to KPI data
+    """
+    semaphore = asyncio.Semaphore(max_concurrent)
+    results = {}
+    
+    async def fetch_with_semaphore(client: KPIsAPIClient, link_id: int):
+        async with semaphore:
+            try:
+                data = await client.fetch_kpis_for_link(link_id)
+                return link_id, data
+            except APIException as e:
+                logger.error(f"Failed to fetch KPIs for link_id={link_id}: {e}")
+                return link_id, []
+    
+    async with KPIsAPIClient() as client:
+        tasks = [fetch_with_semaphore(client, link_id) for link_id in link_ids]
+        completed = await asyncio.gather(*tasks, return_exceptions=True)
+        
+        for result in completed:
+            if isinstance(result, Exception):
+                logger.error(f"Task failed with exception: {result}")
+            else:
+                link_id, data = result
+                results[link_id] = data
+    
+    return results
+
+
+def run_kpis_pipeline(
+    batch_size: int = 1000,
+    max_concurrent_requests: int = 5
+) -> Dict[str, Any]:
+    """
+    Run the KPIs data pipeline with proper error handling and transaction management.
+    
+    Flow:
+    1. Get list of unique link_ids from entities table
+    2. For each link_id, fetch KPIs from API endpoint
+    3. Store KPIs records in PostgreSQL kpis table
+    
+    Args:
+        batch_size: Number of records to process per batch
+        max_concurrent_requests: Maximum concurrent API requests
+        
     Returns:
         Dictionary with pipeline execution statistics
         
@@ -242,10 +595,13 @@ def run_kpis_pipeline() -> Dict[str, Any]:
     
     stats = {
         'total_entities': 0,
+        'total_links': 0,
         'processed_links': 0,
         'skipped_links': 0,
-        'total_kpis_inserted': 0,
-        'errors': []
+        'total_kpis_upserted': 0,
+        'errors': [],
+        'start_time': datetime.now().isoformat(),
+        'end_time': None
     }
     
     # Create tables in the target database if they don't exist
@@ -260,74 +616,88 @@ def run_kpis_pipeline() -> Dict[str, Any]:
             original_exception=e
         )
     
+    # Create indexes for optimization
+    try:
+        logger.info("Creating database indexes")
+        create_kpis_indexes()
+        logger.info("Database indexes created successfully")
+    except Exception as e:
+        logger.warning(f"Could not create all indexes: {str(e)}")
+    
     # Test database connection
     if not db_manager.test_connection():
         raise DatabaseException(
             message="Database connection test failed"
         )
     
-    # Fetch KPIs data for each link ID from the entities table
+    # Step 1: Get unique link_ids from entities table
     try:
-        with db_manager.transaction() as session:
+        with db_manager.get_session() as session:
             # Get all entities
             entities = session.query(Entities).all()
             stats['total_entities'] = len(entities)
             logger.info(f"Found {len(entities)} entities")
             
-            # Track processed link IDs to avoid duplicates
-            processed_link_ids = set()
-            
-            # Prepare all KPIs records for bulk insertion
-            all_kpis_records = []
-            
-            for entity in entities:
-                link_id = entity.linkId
-                
-                # Skip if this link ID has already been processed
-                if link_id in processed_link_ids:
-                    logger.info(f"Skipping already processed link ID: {link_id}")
-                    stats['skipped_links'] += 1
-                    continue
-                
-                try:
-                    # Fetch KPIs data from MongoDB
-                    kpis_data = fetch_kpis_data(link_id)
-                    
-                    if kpis_data:
-                        # Prepare records for bulk insertion
-                        kpis_records = prepare_kpis_records(kpis_data, link_id, entity.deviceId)
-                        all_kpis_records.extend(kpis_records)
-                        stats['processed_links'] += 1
-                        logger.info(f"Prepared {len(kpis_records)} KPIs records for link ID: {link_id}")
-                    else:
-                        logger.warning(f"No KPIs data returned for link ID: {link_id}")
-                    
-                    # Mark this link ID as processed
-                    processed_link_ids.add(link_id)
-                    
-                except APIException as e:
-                    error_msg = f"Failed to fetch KPIs for link ID {link_id}: {str(e)}"
-                    logger.error(error_msg)
-                    stats['errors'].append({
-                        'link_id': link_id,
-                        'error': str(e)
-                    })
-                    # Continue with next entity instead of failing entire pipeline
-                    continue
-            
-            # Bulk insert all KPIs records
-            if all_kpis_records:
-                logger.info(f"Starting bulk insert of {len(all_kpis_records)} KPIs records")
-                inserted_count = db_manager.bulk_insert(
-                    model_class=KPIs,
-                    data=all_kpis_records,
-                    batch_size=1000
+            if not entities:
+                logger.error("No entities found in the database. The entities pipeline must be run first.")
+                raise DatabaseException(
+                    message="No entities found in database. Run entities pipeline first."
                 )
-                stats['total_kpis_inserted'] = inserted_count
-                logger.info(f"Bulk insert completed: {inserted_count} records")
-            else:
-                logger.warning("No KPIs records to insert")
+            
+            # Get unique link_ids with their associated device and kpi info
+            link_info_map: Dict[int, Dict[str, Any]] = {}
+            for entity in entities:
+                if entity.linkId is None:
+                    continue
+                if entity.linkId not in link_info_map:
+                    link_info_map[entity.linkId] = {
+                        'deviceId': entity.deviceId,
+                        'kpiId': entity.kpiId
+                    }
+            
+            stats['total_links'] = len(link_info_map)
+            logger.info(f"Found {len(link_info_map)} unique links to process")
         
+        # Step 2: Fetch KPIs from API for each link_id
+        link_ids = list(link_info_map.keys())
+        
+        # Run async fetch in event loop
+        kpis_results = asyncio.run(
+            fetch_all_kpis_concurrent(link_ids, max_concurrent_requests)
+        )
+        
+        # Step 3: Process and prepare records
+        all_kpis_records = []
+        
+        for link_id, kpis_data in kpis_results.items():
+            if not kpis_data:
+                logger.info(f"No KPIs data for link_id={link_id}")
+                stats['skipped_links'] += 1
+                continue
+            
+            link_info = link_info_map.get(link_id, {})
+            
+            # Prepare records for bulk insertion
+            kpis_records = prepare_kpis_records(
+                kpis_data,
+                link_id,
+                link_info.get('deviceId'),
+                link_info.get('kpiId')
+            )
+            all_kpis_records.extend(kpis_records)
+            stats['processed_links'] += 1
+            logger.info(f"Prepared {len(kpis_records)} KPIs records for link_id={link_id}")
+        
+        # Step 4: Bulk upsert all KPIs records
+        if all_kpis_records:
+            logger.info(f"Starting bulk upsert of {len(all_kpis_records)} KPIs records")
+            upserted_count = bulk_upsert_kpis(all_kpis_records, batch_size=batch_size)
+            stats['total_kpis_upserted'] = upserted_count
+            logger.info(f"Bulk upsert completed: {upserted_count} records")
+        else:
+            logger.info("No KPIs records to process")
+        
+        stats['end_time'] = datetime.now().isoformat()
         logger.info("KPIs data pipeline completed successfully")
         logger.info(f"Pipeline statistics: {stats}")
         
@@ -348,9 +718,19 @@ def run_kpis_pipeline() -> Dict[str, Any]:
 
 
 if __name__ == "__main__":
+    import argparse
+    
+    parser = argparse.ArgumentParser(description='KPIs Pipeline')
+    parser.add_argument('--batch-size', type=int, default=1000, help='Batch size for bulk operations')
+    parser.add_argument('--max-concurrent', type=int, default=5, help='Maximum concurrent API requests')
+    args = parser.parse_args()
+    
     logger.info("Starting KPIs pipeline execution")
     try:
-        result = run_kpis_pipeline()
+        result = run_kpis_pipeline(
+            batch_size=args.batch_size,
+            max_concurrent_requests=args.max_concurrent
+        )
         logger.info(f"KPIs pipeline execution completed successfully: {result}")
     except Exception as e:
         logger.error(f"KPIs pipeline execution failed: {str(e)}")

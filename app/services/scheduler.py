@@ -1,8 +1,5 @@
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
-from app.pipelines.entities_pipeline import run_entities_pipeline
-from app.pipelines.kpis_pipeline import run_kpis_pipeline
-from app.pipelines.site_grades_pipeline import run_site_grades_pipeline
 from loguru import logger
 
 # Global scheduler instance
@@ -16,16 +13,56 @@ def get_scheduler():
         scheduler = BackgroundScheduler()
     return scheduler
 
+def run_pipelines_in_order():
+    """
+    Run all pipelines in the correct order:
+    1. Entities pipeline (populates entities table)
+    2. KPIs pipeline (depends on entities table)
+    3. Site grades pipeline (depends on entities and kpis tables)
+    """
+    from app.pipelines.entities_pipeline import run_entities_pipeline
+    from app.pipelines.kpis_pipeline import run_kpis_pipeline
+    from app.pipelines.site_grades_pipeline import run_site_grades_pipeline
+    
+    logger.info("Starting scheduled pipeline execution in order")
+    
+    # Step 1: Run entities pipeline
+    try:
+        logger.info("Running entities pipeline...")
+        entities_result = run_entities_pipeline()
+        logger.info(f"Entities pipeline completed: {entities_result}")
+    except Exception as e:
+        logger.error(f"Entities pipeline failed: {str(e)}")
+        # Don't continue if entities pipeline fails
+        return
+    
+    # Step 2: Run KPIs pipeline (depends on entities)
+    try:
+        logger.info("Running KPIs pipeline...")
+        kpis_result = run_kpis_pipeline()
+        logger.info(f"KPIs pipeline completed: {kpis_result}")
+    except Exception as e:
+        logger.error(f"KPIs pipeline failed: {str(e)}")
+        # Continue to site grades even if KPIs fails
+    
+    # Step 3: Run site grades pipeline (depends on entities and kpis)
+    try:
+        logger.info("Running site grades pipeline...")
+        site_grades_result = run_site_grades_pipeline()
+        logger.info(f"Site grades pipeline completed: {site_grades_result}")
+    except Exception as e:
+        logger.error(f"Site grades pipeline failed: {str(e)}")
+    
+    logger.info("Scheduled pipeline execution completed")
+
 def schedule_pipeline():
-    """Schedule the pipelines to run at midnight every day."""
+    """Schedule the pipelines to run at midnight every day in the correct order."""
     scheduler = get_scheduler()
 
-    # Schedule the pipeline to run at midnight (00:00) every day
+    # Schedule a single job that runs all pipelines in order
     trigger = CronTrigger(hour=0, minute=0)
-    scheduler.add_job(run_entities_pipeline, trigger, id='entities_pipeline', replace_existing=True)
-    scheduler.add_job(run_kpis_pipeline, trigger, id='kpis_pipeline', replace_existing=True)
-    scheduler.add_job(run_site_grades_pipeline, trigger, id='site_grades_pipeline', replace_existing=True)
-    logger.info("Pipeline jobs scheduled to run at midnight every day")
+    scheduler.add_job(run_pipelines_in_order, trigger, id='pipelines_ordered', replace_existing=True)
+    logger.info("Pipeline jobs scheduled to run at midnight every day (in order: entities -> kpis -> site_grades)")
 
     return scheduler
 
