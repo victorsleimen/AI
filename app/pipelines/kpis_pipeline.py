@@ -389,16 +389,6 @@ def create_kpis_tables() -> bool:
                 logger.debug(f"Created index: {index_sql.split('INDEX')[1].split('ON')[0].strip()}")
             except Exception as e:
                 logger.debug(f"Index creation note: {str(e)}")
-        
-        # Try to create unique index for deduplication
-        try:
-            unique_index_sql = """CREATE UNIQUE INDEX IF NOT EXISTS idx_kpis_unique 
-                                  ON kpis ("kpiId", "timestamp", "deviceId")"""
-            session.execute(text(unique_index_sql))
-            session.commit()
-            logger.info("Created unique index for deduplication")
-        except Exception as e:
-            logger.debug(f"Unique index creation note: {str(e)}")
     
     logger.info("Database indexes created/verified")
     return True
@@ -657,7 +647,7 @@ def bulk_upsert_kpis_task(
                     upsert_sql = text("""
                         INSERT INTO kpis ("kpiId", "timestamp", "max", "min", "avg", "StandardDeviation", "totalRawEntries", "linkId", "deviceId")
                         VALUES (:kpiId, :timestamp, :max, :min, :avg, :StandardDeviation, :totalRawEntries, :linkId, :deviceId)
-                        ON CONFLICT ("kpiId", "timestamp", "deviceId") 
+                        ON CONFLICT ON CONSTRAINT kpis_unique_idx
                         DO UPDATE SET
                             "max" = EXCLUDED."max",
                             "min" = EXCLUDED."min",
@@ -687,7 +677,7 @@ def bulk_upsert_kpis_task(
                         upsert_sql = text("""
                             INSERT INTO kpis ("kpiId", "timestamp", "max", "min", "avg", "StandardDeviation", "totalRawEntries", "linkId", "deviceId")
                             VALUES (:kpiId, :timestamp, :max, :min, :avg, :StandardDeviation, :totalRawEntries, :linkId, :deviceId)
-                            ON CONFLICT ("kpiId", "timestamp", "deviceId") 
+                            ON CONFLICT ON CONSTRAINT kpis_unique_idx
                             DO UPDATE SET
                                 "max" = EXCLUDED."max",
                                 "min" = EXCLUDED."min",

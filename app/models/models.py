@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Float, DateTime
+from sqlalchemy import Column, Integer, String, Float, DateTime, UniqueConstraint
 from sqlalchemy.ext.declarative import declarative_base
 
 Base = declarative_base()
@@ -37,6 +37,9 @@ class Entities(Base):
 
 class KPIs(Base):
     __tablename__ = 'kpis'
+    __table_args__ = (
+        UniqueConstraint('kpiId', 'timestamp', 'deviceId', name='kpis_unique_idx'),
+    )
     
     id = Column(Integer, primary_key=True, autoincrement=True)  # serial
     kpiId = Column(Integer)  # integer
