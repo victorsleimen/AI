@@ -617,7 +617,7 @@ def transform_kpis_data(
 )
 def bulk_upsert_kpis_task(
     records: List[Dict[str, Any]], 
-    batch_size: int = 1000
+    batch_size: int = 5000
 ) -> int:
     """
     Perform bulk upsert (insert or update) operation with batching.
@@ -723,7 +723,7 @@ def bulk_upsert_kpis_task(
     timeout_seconds=7200  # 2 hour timeout
 )
 def run_kpis_pipeline(
-    batch_size: int = 1000,
+    batch_size: int = 5000,
     max_concurrent_requests: int = 5,
     skip_table_creation: bool = False
 ) -> Dict[str, Any]:
@@ -865,7 +865,7 @@ if __name__ == "__main__":
     parser.add_argument(
         '--batch-size', 
         type=int, 
-        default=1000, 
+        default=5000, 
         help='Batch size for bulk operations'
     )
     parser.add_argument(

@@ -257,7 +257,7 @@ def transform_entities_data(
 )
 def load_entities_data(
     entity_records: List[Dict[str, Any]],
-    batch_size: int = 1000
+    batch_size: int = 5000
 ) -> int:
     """
     Load entity records into the target database using bulk insert.
@@ -306,7 +306,7 @@ def load_entities_data(
     timeout_seconds=3600  # 1 hour timeout
 )
 def run_entities_pipeline(
-    batch_size: int = 1000,
+    batch_size: int = 5000,
     skip_table_creation: bool = False
 ) -> Dict[str, Any]:
     """
@@ -405,7 +405,7 @@ if __name__ == "__main__":
     parser.add_argument(
         '--batch-size', 
         type=int, 
-        default=1000, 
+        default=5000, 
         help='Batch size for bulk operations'
     )
     parser.add_argument(

@@ -144,7 +144,7 @@ class DatabaseManager:
         self,
         model_class: Any,
         data: List[Dict[str, Any]],
-        batch_size: int = 1000,
+        batch_size: int = 5000,
         return_defaults: bool = False
     ) -> int:
         """
@@ -200,7 +200,7 @@ class DatabaseManager:
         self,
         model_class: Any,
         data: List[Dict[str, Any]],
-        batch_size: int = 1000
+        batch_size: int = 5000
     ) -> int:
         """
         Perform bulk update operation with batching.        
