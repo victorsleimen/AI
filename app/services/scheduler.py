@@ -15,7 +15,7 @@ def get_scheduler():
 
 def run_pipelines_in_order():
     """
-    Run all pipelines in the correct order:
+    Run all pipelines in the following order:
     1. Entities pipeline (populates entities table)
     2. KPIs pipeline (depends on entities table)
     3. Site grades pipeline (depends on entities and kpis tables)

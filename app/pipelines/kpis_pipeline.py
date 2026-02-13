@@ -1,8 +1,8 @@
 """
-KPIs Pipeline Module
+KPIs Pipeline Module with Prefect Integration
 
 This module handles the extraction of KPI data from the KPIs API endpoint
-and insertion into PostgreSQL (kpis table).
+and insertion into PostgreSQL (kpis table) using Prefect for orchestration.
 
 Flow:
 1. Get list of unique link_ids from entities table
@@ -10,30 +10,35 @@ Flow:
 3. Store KPIs records in PostgreSQL kpis table
 
 Features:
+- Prefect task-based architecture with async support
 - Rate limiting with token bucket algorithm
 - Exponential backoff retry logic
 - Connection pooling for HTTP requests
 - Deduplication using upsert logic
 - Database indexes for query optimization
 - Batch processing for large data volumes
-- Production-ready error handling
+- Built-in monitoring and observability
 """
 
 import httpx
 import asyncio
 import time
 from typing import List, Dict, Any, Optional
-from datetime import datetime
+from datetime import datetime, timedelta
 from contextlib import asynccontextmanager
 
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 from loguru import logger
+from prefect import task, flow, get_run_logger
+from prefect.tasks import task_input_hash
+from prefect.concurrency.sync import concurrency
 
 from app.core.config import settings
 from app.models.models import Entities, KPIs, Base
 from app.core.database import DatabaseManager
-from app.core.exceptions import APIException, DatabaseException, ErrorCode
+from app.core.exceptions import APIException, DatabaseException, ErrorCode, PipelineException
+
 
 # Initialize SQLAlchemy engine and session with connection pooling
 target_database_url = settings.target_database_url
@@ -308,7 +313,219 @@ class KPIsAPIClient:
         )
 
 
-def prepare_kpis_records(
+# ============== Prefect Tasks ==============
+
+@task(
+    name="test-database-connection",
+    description="Test connectivity to target database",
+    retries=3,
+    retry_delay_seconds=5,
+    tags=["database", "connectivity"]
+)
+def test_database_connection() -> bool:
+    """
+    Test database connection to target database.
+    
+    Returns:
+        True if connection successful
+        
+    Raises:
+        DatabaseException: If connection fails
+    """
+    logger.info("Testing database connection")
+    
+    if not db_manager.test_connection():
+        raise DatabaseException(
+            message="Database connection test failed"
+        )
+    
+    logger.info("Database connection successful")
+    return True
+
+
+@task(
+    name="create-kpis-tables",
+    description="Create KPIs table and indexes in target database",
+    retries=2,
+    retry_delay_seconds=10,
+    tags=["database", "ddl"]
+)
+def create_kpis_tables() -> bool:
+    """
+    Create the KPIs table and indexes in the target database.
+    
+    Returns:
+        True if table creation successful
+        
+    Raises:
+        DatabaseException: If table creation fails
+    """
+    logger.info("Creating KPIs table in target database")
+    
+    try:
+        Base.metadata.create_all(engine)
+        logger.info("KPIs table created or already exists")
+    except Exception as e:
+        logger.error(f"Error creating tables: {str(e)}")
+        raise DatabaseException(
+            message="Failed to create database tables",
+            original_exception=e
+        )
+    
+    # Create indexes
+    indexes = [
+        "CREATE INDEX IF NOT EXISTS idx_kpis_link_id ON kpis (\"linkId\")",
+        "CREATE INDEX IF NOT EXISTS idx_kpis_timestamp ON kpis (\"timestamp\")",
+        "CREATE INDEX IF NOT EXISTS idx_kpis_device_id ON kpis (\"deviceId\")",
+        "CREATE INDEX IF NOT EXISTS idx_kpis_link_timestamp ON kpis (\"linkId\", \"timestamp\")",
+        "CREATE INDEX IF NOT EXISTS idx_kpis_device_timestamp ON kpis (\"deviceId\", \"timestamp\")"
+    ]
+    
+    with db_manager.get_session() as session:
+        for index_sql in indexes:
+            try:
+                session.execute(text(index_sql))
+                session.commit()
+                logger.debug(f"Created index: {index_sql.split('INDEX')[1].split('ON')[0].strip()}")
+            except Exception as e:
+                logger.debug(f"Index creation note: {str(e)}")
+        
+        # Try to create unique index for deduplication
+        try:
+            unique_index_sql = """CREATE UNIQUE INDEX IF NOT EXISTS idx_kpis_unique 
+                                  ON kpis ("kpiId", "timestamp", "deviceId")"""
+            session.execute(text(unique_index_sql))
+            session.commit()
+            logger.info("Created unique index for deduplication")
+        except Exception as e:
+            logger.debug(f"Unique index creation note: {str(e)}")
+    
+    logger.info("Database indexes created/verified")
+    return True
+
+
+@task(
+    name="get-link-ids",
+    description="Extract unique link IDs from entities table",
+    tags=["database", "extraction"]
+)
+def get_link_ids() -> Dict[int, Dict[str, Any]]:
+    """
+    Get unique link_ids from entities table with their associated info.
+    
+    Returns:
+        Dictionary mapping link_id to device and kpi info
+        
+    Raises:
+        DatabaseException: If query fails or no entities found
+    """
+    logger.info("Fetching link IDs from entities table")
+    
+    with db_manager.get_session() as session:
+        entities = session.query(Entities).all()
+        logger.info(f"Found {len(entities)} entities")
+        
+        if not entities:
+            raise DatabaseException(
+                message="No entities found in database. Run entities pipeline first."
+            )
+        
+        # Get unique link_ids with their associated device and kpi info
+        link_info_map: Dict[int, Dict[str, Any]] = {}
+        for entity in entities:
+            if entity.linkId is None:
+                continue
+            if entity.linkId not in link_info_map:
+                link_info_map[entity.linkId] = {
+                    'deviceId': entity.deviceId,
+                    'kpiId': entity.kpiId
+                }
+        
+        logger.info(f"Found {len(link_info_map)} unique links to process")
+        return link_info_map
+
+
+@task(
+    name="fetch-kpis-for-link",
+    description="Fetch KPI data for a single link ID from API",
+    retries=3,
+    retry_delay_seconds=lambda retry_count: 2 ** retry_count,
+    tags=["api", "extraction"],
+    cache_key_fn=task_input_hash,
+    cache_expiration=timedelta(hours=1)
+)
+async def fetch_kpis_for_link_task(
+    link_id: int,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None
+) -> List[Dict[str, Any]]:
+    """
+    Fetch KPI data for a single link ID with Prefect retry handling.
+    
+    Args:
+        link_id: Link ID to fetch KPIs for
+        start_date: Start date for KPI data
+        end_date: End date for KPI data
+        
+    Returns:
+        List of KPI data records
+    """
+    async with KPIsAPIClient() as client:
+        data = await client.fetch_kpis_for_link(link_id, start_date, end_date)
+        return data
+
+
+@task(
+    name="fetch-all-kpis",
+    description="Fetch KPIs for all link IDs concurrently",
+    tags=["api", "extraction", "concurrent"]
+)
+async def fetch_all_kpis_task(
+    link_ids: List[int],
+    max_concurrent: int = 5
+) -> Dict[int, List[Dict[str, Any]]]:
+    """
+    Fetch KPIs for multiple link IDs concurrently with rate limiting.
+    
+    Args:
+        link_ids: List of link IDs to fetch
+        max_concurrent: Maximum concurrent requests
+        
+    Returns:
+        Dictionary mapping link_id to KPI data
+    """
+    semaphore = asyncio.Semaphore(max_concurrent)
+    results = {}
+    
+    async def fetch_with_semaphore(link_id: int):
+        async with semaphore:
+            try:
+                async with KPIsAPIClient() as client:
+                    data = await client.fetch_kpis_for_link(link_id)
+                    return link_id, data
+            except APIException as e:
+                logger.error(f"Failed to fetch KPIs for link_id={link_id}: {e}")
+                return link_id, []
+    
+    tasks = [fetch_with_semaphore(link_id) for link_id in link_ids]
+    completed = await asyncio.gather(*tasks, return_exceptions=True)
+    
+    for result in completed:
+        if isinstance(result, Exception):
+            logger.error(f"Task failed with exception: {result}")
+        else:
+            link_id, data = result
+            results[link_id] = data
+    
+    return results
+
+
+@task(
+    name="transform-kpis-data",
+    description="Transform raw KPI data into insertable records",
+    tags=["transformation"]
+)
+def transform_kpis_data(
     kpis_data: List[Dict[str, Any]],
     link_id: int,
     device_id: Optional[int] = None,
@@ -320,8 +537,8 @@ def prepare_kpis_records(
     Args:
         kpis_data: Raw KPIs data from API
         link_id: Link ID from entities table
-        device_id: Device ID (optional, extracted from data if not provided)
-        kpi_id: KPI ID (optional, extracted from data if not provided)
+        device_id: Device ID (optional)
+        kpi_id: KPI ID (optional)
         
     Returns:
         List of prepared KPIs records
@@ -397,52 +614,23 @@ def prepare_kpis_records(
         
         records.append(record)
     
+    logger.info(f"Transformed {len(records)} KPI records for link_id={link_id}")
     return records
 
 
-def create_kpis_indexes():
-    """
-    Create database indexes for the kpis table to optimize queries.
-    Handles VARCHAR column types.
-    """
-    indexes = [
-        # Index for link-based queries
-        "CREATE INDEX IF NOT EXISTS idx_kpis_link_id ON kpis (\"linkId\")",
-        # Index for timestamp-based queries
-        "CREATE INDEX IF NOT EXISTS idx_kpis_timestamp ON kpis (\"timestamp\")",
-        # Index for device-based queries
-        "CREATE INDEX IF NOT EXISTS idx_kpis_device_id ON kpis (\"deviceId\")",
-        # Composite index for common query patterns
-        "CREATE INDEX IF NOT EXISTS idx_kpis_link_timestamp ON kpis (\"linkId\", \"timestamp\")",
-        "CREATE INDEX IF NOT EXISTS idx_kpis_device_timestamp ON kpis (\"deviceId\", \"timestamp\")"
-    ]
-    
-    with db_manager.get_session() as session:
-        for index_sql in indexes:
-            try:
-                session.execute(text(index_sql))
-                session.commit()
-                logger.debug(f"Created index: {index_sql.split('INDEX')[1].split('ON')[0].strip()}")
-            except Exception as e:
-                logger.debug(f"Index creation note: {str(e)}")
-        
-        # Try to create unique index for deduplication
-        try:
-            unique_index_sql = """CREATE UNIQUE INDEX IF NOT EXISTS idx_kpis_unique 
-                                  ON kpis ("kpiId", "timestamp", "deviceId")"""
-            session.execute(text(unique_index_sql))
-            session.commit()
-            logger.info("Created unique index for deduplication")
-        except Exception as e:
-            logger.debug(f"Unique index creation note: {str(e)}")
-    
-    logger.info("Database indexes created/verified")
-
-
-def bulk_upsert_kpis(records: List[Dict[str, Any]], batch_size: int = 1000) -> int:
+@task(
+    name="bulk-upsert-kpis",
+    description="Bulk upsert KPI records into database",
+    retries=3,
+    retry_delay_seconds=5,
+    tags=["database", "loading"]
+)
+def bulk_upsert_kpis_task(
+    records: List[Dict[str, Any]], 
+    batch_size: int = 1000
+) -> int:
     """
     Perform bulk upsert (insert or update) operation with batching.
-    This prevents duplicate records by using ON CONFLICT logic.
     
     Args:
         records: List of KPI records to upsert
@@ -457,18 +645,19 @@ def bulk_upsert_kpis(records: List[Dict[str, Any]], batch_size: int = 1000) -> i
     
     total_processed = 0
     
-    with db_manager.get_session() as session:
-        for i in range(0, len(records), batch_size):
-            batch = records[i:i + batch_size]
-            
+    for i in range(0, len(records), batch_size):
+        batch = records[i:i + batch_size]
+        batch_success = False
+        
+        # Use a fresh session for each batch to avoid InFailedSqlTransaction errors
+        with db_manager.get_session() as session:
             try:
                 # Use raw SQL for upsert to handle VARCHAR columns properly
                 for record in batch:
-                    # Try with unique constraint first
                     upsert_sql = text("""
                         INSERT INTO kpis ("kpiId", "timestamp", "max", "min", "avg", "StandardDeviation", "totalRawEntries", "linkId", "deviceId")
                         VALUES (:kpiId, :timestamp, :max, :min, :avg, :StandardDeviation, :totalRawEntries, :linkId, :deviceId)
-                        ON CONFLICT ON CONSTRAINT idx_kpis_unique 
+                        ON CONFLICT ("kpiId", "timestamp", "deviceId") 
                         DO UPDATE SET
                             "max" = EXCLUDED."max",
                             "min" = EXCLUDED."min",
@@ -481,19 +670,24 @@ def bulk_upsert_kpis(records: List[Dict[str, Any]], batch_size: int = 1000) -> i
                 
                 session.commit()
                 total_processed += len(batch)
+                batch_success = True
                 logger.debug(f"Upserted batch {i//batch_size + 1}: {len(batch)} records")
                 
             except Exception as e:
-                session.rollback()
                 logger.warning(f"Batch upsert failed, trying individual records: {str(e)}")
-                
-                # Try individual inserts for this batch
-                for record in batch:
+                # Session will be closed and rolled back by context manager
+                # Process each record individually with its own session below
+        
+        # Process failed batch records individually with fresh sessions
+        if not batch_success:
+            for record in batch:
+                # Each record gets its own session to avoid transaction state issues
+                with db_manager.get_session() as individual_session:
                     try:
                         upsert_sql = text("""
                             INSERT INTO kpis ("kpiId", "timestamp", "max", "min", "avg", "StandardDeviation", "totalRawEntries", "linkId", "deviceId")
                             VALUES (:kpiId, :timestamp, :max, :min, :avg, :StandardDeviation, :totalRawEntries, :linkId, :deviceId)
-                            ON CONFLICT ON CONSTRAINT idx_kpis_unique 
+                            ON CONFLICT ("kpiId", "timestamp", "deviceId") 
                             DO UPDATE SET
                                 "max" = EXCLUDED."max",
                                 "min" = EXCLUDED."min",
@@ -502,86 +696,62 @@ def bulk_upsert_kpis(records: List[Dict[str, Any]], batch_size: int = 1000) -> i
                                 "totalRawEntries" = EXCLUDED."totalRawEntries",
                                 "linkId" = EXCLUDED."linkId"
                         """)
-                        session.execute(upsert_sql, record)
-                        session.commit()
+                        individual_session.execute(upsert_sql, record)
+                        individual_session.commit()
                         total_processed += 1
                     except Exception as inner_e:
-                        if "constraint" in str(inner_e).lower() or "idx_kpis_unique" in str(inner_e).lower():
+                        error_str = str(inner_e).lower()
+                        if "constraint" in error_str or "idx_kpis_unique" in error_str or "unique" in error_str or "duplicate" in error_str:
                             try:
+                                # Rollback the failed transaction before attempting fallback
+                                individual_session.rollback()
                                 insert_sql = text("""
                                     INSERT INTO kpis ("kpiId", "timestamp", "max", "min", "avg", "StandardDeviation", "totalRawEntries", "linkId", "deviceId")
                                     VALUES (:kpiId, :timestamp, :max, :min, :avg, :StandardDeviation, :totalRawEntries, :linkId, :deviceId)
                                     ON CONFLICT DO NOTHING
                                 """)
-                                session.execute(insert_sql, record)
-                                session.commit()
+                                individual_session.execute(insert_sql, record)
+                                individual_session.commit()
                                 total_processed += 1
                             except Exception as fallback_e:
                                 logger.warning(f"Failed to insert record: {record}, error: {str(fallback_e)}")
-                                session.rollback()
                         else:
                             logger.warning(f"Failed to upsert record: {record}, error: {str(inner_e)}")
-                            session.rollback()
     
     logger.info(f"Bulk upsert completed: {total_processed} records processed")
     return total_processed
 
 
-async def fetch_all_kpis_concurrent(
-    link_ids: List[int],
-    max_concurrent: int = 5
-) -> Dict[int, List[Dict[str, Any]]]:
-    """
-    Fetch KPIs for multiple link IDs concurrently with rate limiting.
-    
-    Args:
-        link_ids: List of link IDs to fetch
-        max_concurrent: Maximum concurrent requests
-        
-    Returns:
-        Dictionary mapping link_id to KPI data
-    """
-    semaphore = asyncio.Semaphore(max_concurrent)
-    results = {}
-    
-    async def fetch_with_semaphore(client: KPIsAPIClient, link_id: int):
-        async with semaphore:
-            try:
-                data = await client.fetch_kpis_for_link(link_id)
-                return link_id, data
-            except APIException as e:
-                logger.error(f"Failed to fetch KPIs for link_id={link_id}: {e}")
-                return link_id, []
-    
-    async with KPIsAPIClient() as client:
-        tasks = [fetch_with_semaphore(client, link_id) for link_id in link_ids]
-        completed = await asyncio.gather(*tasks, return_exceptions=True)
-        
-        for result in completed:
-            if isinstance(result, Exception):
-                logger.error(f"Task failed with exception: {result}")
-            else:
-                link_id, data = result
-                results[link_id] = data
-    
-    return results
+# ============== Prefect Flow ==============
 
-
+@flow(
+    name="kpis-pipeline",
+    description="ETL pipeline for extracting and loading KPI data from API",
+    retries=1,
+    retry_delay_seconds=60,
+    log_prints=True,
+    timeout_seconds=7200  # 2 hour timeout
+)
 def run_kpis_pipeline(
     batch_size: int = 1000,
-    max_concurrent_requests: int = 5
+    max_concurrent_requests: int = 5,
+    skip_table_creation: bool = False
 ) -> Dict[str, Any]:
     """
-    Run the KPIs data pipeline with proper error handling and transaction management.
+    Run the KPIs data pipeline with Prefect orchestration.
     
     Flow:
-    1. Get list of unique link_ids from entities table
-    2. For each link_id, fetch KPIs from API endpoint
-    3. Store KPIs records in PostgreSQL kpis table
+    1. Test database connection
+    2. Create tables and indexes (optional)
+    3. Get link IDs from entities table
+    4. Fetch KPIs from API for each link
+    5. Transform and prepare records
+    6. Bulk upsert into database
     
     Args:
         batch_size: Number of records to process per batch
         max_concurrent_requests: Maximum concurrent API requests
+        skip_table_creation: Skip table creation if already exists
         
     Returns:
         Dictionary with pipeline execution statistics
@@ -589,9 +759,7 @@ def run_kpis_pipeline(
     Raises:
         PipelineException: If pipeline execution fails
     """
-    from app.core.exceptions import PipelineException
-    
-    logger.info("Starting KPIs data pipeline")
+    logger.info("Starting KPIs data pipeline with Prefect")
     
     stats = {
         'total_entities': 0,
@@ -601,72 +769,30 @@ def run_kpis_pipeline(
         'total_kpis_upserted': 0,
         'errors': [],
         'start_time': datetime.now().isoformat(),
-        'end_time': None
+        'end_time': None,
+        'status': 'started'
     }
     
-    # Create tables in the target database if they don't exist
     try:
-        logger.info("Creating tables in target database if they don't exist")
-        Base.metadata.create_all(engine)
-        logger.info("Tables created or already exist")
-    except Exception as e:
-        logger.error(f"Error creating tables: {str(e)}")
-        raise DatabaseException(
-            message="Failed to create database tables",
-            original_exception=e
-        )
-    
-    # Create indexes for optimization
-    try:
-        logger.info("Creating database indexes")
-        create_kpis_indexes()
-        logger.info("Database indexes created successfully")
-    except Exception as e:
-        logger.warning(f"Could not create all indexes: {str(e)}")
-    
-    # Test database connection
-    if not db_manager.test_connection():
-        raise DatabaseException(
-            message="Database connection test failed"
-        )
-    
-    # Step 1: Get unique link_ids from entities table
-    try:
-        with db_manager.get_session() as session:
-            # Get all entities
-            entities = session.query(Entities).all()
-            stats['total_entities'] = len(entities)
-            logger.info(f"Found {len(entities)} entities")
-            
-            if not entities:
-                logger.error("No entities found in the database. The entities pipeline must be run first.")
-                raise DatabaseException(
-                    message="No entities found in database. Run entities pipeline first."
-                )
-            
-            # Get unique link_ids with their associated device and kpi info
-            link_info_map: Dict[int, Dict[str, Any]] = {}
-            for entity in entities:
-                if entity.linkId is None:
-                    continue
-                if entity.linkId not in link_info_map:
-                    link_info_map[entity.linkId] = {
-                        'deviceId': entity.deviceId,
-                        'kpiId': entity.kpiId
-                    }
-            
-            stats['total_links'] = len(link_info_map)
-            logger.info(f"Found {len(link_info_map)} unique links to process")
+        # Step 1: Test database connection
+        test_database_connection()
         
-        # Step 2: Fetch KPIs from API for each link_id
+        # Step 2: Create tables and indexes
+        if not skip_table_creation:
+            create_kpis_tables()
+        
+        # Step 3: Get link IDs from entities
+        link_info_map = get_link_ids()
+        stats['total_links'] = len(link_info_map)
+        
         link_ids = list(link_info_map.keys())
         
-        # Run async fetch in event loop
+        # Step 4: Fetch KPIs from API (async)
         kpis_results = asyncio.run(
-            fetch_all_kpis_concurrent(link_ids, max_concurrent_requests)
+            fetch_all_kpis_task(link_ids, max_concurrent_requests)
         )
         
-        # Step 3: Process and prepare records
+        # Step 5: Transform and prepare records
         all_kpis_records = []
         
         for link_id, kpis_data in kpis_results.items():
@@ -677,40 +803,65 @@ def run_kpis_pipeline(
             
             link_info = link_info_map.get(link_id, {})
             
-            # Prepare records for bulk insertion
-            kpis_records = prepare_kpis_records(
-                kpis_data,
-                link_id,
-                link_info.get('deviceId'),
-                link_info.get('kpiId')
+            # Transform records
+            kpis_records = transform_kpis_data(
+                kpis_data=kpis_data,
+                link_id=link_id,
+                device_id=link_info.get('deviceId'),
+                kpi_id=link_info.get('kpiId')
             )
             all_kpis_records.extend(kpis_records)
             stats['processed_links'] += 1
             logger.info(f"Prepared {len(kpis_records)} KPIs records for link_id={link_id}")
         
-        # Step 4: Bulk upsert all KPIs records
+        # Step 6: Bulk upsert all KPIs records
         if all_kpis_records:
             logger.info(f"Starting bulk upsert of {len(all_kpis_records)} KPIs records")
-            upserted_count = bulk_upsert_kpis(all_kpis_records, batch_size=batch_size)
+            upserted_count = bulk_upsert_kpis_task(all_kpis_records, batch_size=batch_size)
             stats['total_kpis_upserted'] = upserted_count
             logger.info(f"Bulk upsert completed: {upserted_count} records")
         else:
             logger.info("No KPIs records to process")
         
         stats['end_time'] = datetime.now().isoformat()
+        stats['status'] = 'completed'
+        
         logger.info("KPIs data pipeline completed successfully")
         logger.info(f"Pipeline statistics: {stats}")
         
         return stats
         
     except DatabaseException as e:
-        logger.error(f"Database error in KPIs pipeline: {str(e)}")
+        error_msg = f"Database error in KPIs pipeline: {str(e)}"
+        logger.error(error_msg)
+        stats['errors'].append(error_msg)
+        stats['status'] = 'failed'
+        stats['end_time'] = datetime.now().isoformat()
+        
         raise PipelineException(
             message="KPIs pipeline failed due to database error",
             original_exception=e
         )
+        
+    except APIException as e:
+        error_msg = f"API error in KPIs pipeline: {str(e)}"
+        logger.error(error_msg)
+        stats['errors'].append(error_msg)
+        stats['status'] = 'failed'
+        stats['end_time'] = datetime.now().isoformat()
+        
+        raise PipelineException(
+            message="KPIs pipeline failed due to API error",
+            original_exception=e
+        )
+        
     except Exception as e:
-        logger.error(f"Unexpected error in KPIs pipeline: {str(e)}")
+        error_msg = f"Unexpected error in KPIs pipeline: {str(e)}"
+        logger.error(error_msg)
+        stats['errors'].append(error_msg)
+        stats['status'] = 'failed'
+        stats['end_time'] = datetime.now().isoformat()
+        
         raise PipelineException(
             message="KPIs pipeline failed unexpectedly",
             original_exception=e
@@ -720,16 +871,33 @@ def run_kpis_pipeline(
 if __name__ == "__main__":
     import argparse
     
-    parser = argparse.ArgumentParser(description='KPIs Pipeline')
-    parser.add_argument('--batch-size', type=int, default=1000, help='Batch size for bulk operations')
-    parser.add_argument('--max-concurrent', type=int, default=5, help='Maximum concurrent API requests')
+    parser = argparse.ArgumentParser(description='KPIs Pipeline with Prefect')
+    parser.add_argument(
+        '--batch-size', 
+        type=int, 
+        default=1000, 
+        help='Batch size for bulk operations'
+    )
+    parser.add_argument(
+        '--max-concurrent', 
+        type=int, 
+        default=5, 
+        help='Maximum concurrent API requests'
+    )
+    parser.add_argument(
+        '--skip-table-creation',
+        action='store_true',
+        help='Skip table creation step'
+    )
     args = parser.parse_args()
     
-    logger.info("Starting KPIs pipeline execution")
+    logger.info("Starting KPIs pipeline execution with Prefect")
+    
     try:
         result = run_kpis_pipeline(
             batch_size=args.batch_size,
-            max_concurrent_requests=args.max_concurrent
+            max_concurrent_requests=args.max_concurrent,
+            skip_table_creation=args.skip_table_creation
         )
         logger.info(f"KPIs pipeline execution completed successfully: {result}")
     except Exception as e:

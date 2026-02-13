@@ -72,6 +72,17 @@ class Settings(BaseSettings):
     enable_alerting: bool = True
     alert_webhook_url: Optional[str] = None
     
+    # Prefect configuration
+    prefect_api_url: Optional[str] = None  # Prefect Cloud API URL or local server
+    prefect_work_pool_name: str = "default-agent-pool"
+    prefect_work_queue_name: str = "default"
+    prefect_task_retry_count: int = 3
+    prefect_task_retry_delay_seconds: int = 5
+    prefect_flow_timeout_seconds: int = 7200  # 2 hours default
+    prefect_task_timeout_seconds: int = 600   # 10 minutes default
+    prefect_cache_expiration_hours: int = 1
+    prefect_log_level: str = "INFO"
+    
     # Email configuration
     email_host: Optional[str] = None
     email_port: Optional[int] = None

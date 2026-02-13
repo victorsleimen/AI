@@ -37,7 +37,11 @@ SQLAlchemy==2.0.46
 pathlib==1.0.1
 rich==14.3.2
 loguru==0.7.3
+
+# Workflow Orchestration - Prefect
 prefect==3.6.17
+prefect-docker==0.6.2
+prefect-kubernetes==0.5.6
 tenacity==9.1.4
 urllib3==2.6.3
 
