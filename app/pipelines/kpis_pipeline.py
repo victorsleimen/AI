@@ -374,6 +374,7 @@ def create_kpis_tables() -> bool:
     
     # Create indexes
     indexes = [
+        "CREATE UNIQUE INDEX IF NOT EXISTS kpis_unique_idx ON kpis (\"kpiId\", \"timestamp\", \"deviceId\")",
         "CREATE INDEX IF NOT EXISTS idx_kpis_link_id ON kpis (\"linkId\")",
         "CREATE INDEX IF NOT EXISTS idx_kpis_timestamp ON kpis (\"timestamp\")",
         "CREATE INDEX IF NOT EXISTS idx_kpis_device_id ON kpis (\"deviceId\")",
@@ -617,14 +618,14 @@ def transform_kpis_data(
 )
 def bulk_upsert_kpis_task(
     records: List[Dict[str, Any]], 
-    batch_size: int = 5000
+    batch_size: Optional[int] = None
 ) -> int:
     """
     Perform bulk upsert (insert or update) operation with batching.
     
     Args:
         records: List of KPI records to upsert
-        batch_size: Number of records to process per batch
+        batch_size: Number of records to process per batch (defaults to settings.batch_size)
         
     Returns:
         Number of records processed
@@ -632,6 +633,9 @@ def bulk_upsert_kpis_task(
     if not records:
         logger.warning("No records provided for upsert")
         return 0
+    
+    # Use configured batch size if not provided
+    batch_size = batch_size or settings.batch_size
     
     total_processed = 0
     
@@ -647,7 +651,7 @@ def bulk_upsert_kpis_task(
                     upsert_sql = text("""
                         INSERT INTO kpis ("kpiId", "timestamp", "max", "min", "avg", "StandardDeviation", "totalRawEntries", "linkId", "deviceId")
                         VALUES (:kpiId, :timestamp, :max, :min, :avg, :StandardDeviation, :totalRawEntries, :linkId, :deviceId)
-                        ON CONFLICT ON CONSTRAINT kpis_unique_idx
+                        ON CONFLICT ("kpiId", "timestamp", "deviceId")
                         DO UPDATE SET
                             "max" = EXCLUDED."max",
                             "min" = EXCLUDED."min",
@@ -677,7 +681,7 @@ def bulk_upsert_kpis_task(
                         upsert_sql = text("""
                             INSERT INTO kpis ("kpiId", "timestamp", "max", "min", "avg", "StandardDeviation", "totalRawEntries", "linkId", "deviceId")
                             VALUES (:kpiId, :timestamp, :max, :min, :avg, :StandardDeviation, :totalRawEntries, :linkId, :deviceId)
-                            ON CONFLICT ON CONSTRAINT kpis_unique_idx
+                            ON CONFLICT ("kpiId", "timestamp", "deviceId")
                             DO UPDATE SET
                                 "max" = EXCLUDED."max",
                                 "min" = EXCLUDED."min",
@@ -723,7 +727,7 @@ def bulk_upsert_kpis_task(
     timeout_seconds=7200  # 2 hour timeout
 )
 def run_kpis_pipeline(
-    batch_size: int = 5000,
+    batch_size: Optional[int] = None,
     max_concurrent_requests: int = 5,
     skip_table_creation: bool = False
 ) -> Dict[str, Any]:
@@ -739,7 +743,7 @@ def run_kpis_pipeline(
     6. Bulk upsert into database
     
     Args:
-        batch_size: Number of records to process per batch
+        batch_size: Number of records to process per batch (defaults to settings.batch_size)
         max_concurrent_requests: Maximum concurrent API requests
         skip_table_creation: Skip table creation if already exists
         
@@ -749,7 +753,10 @@ def run_kpis_pipeline(
     Raises:
         PipelineException: If pipeline execution fails
     """
-    logger.info("Starting KPIs data pipeline with Prefect")
+    # Use configured batch size if not provided
+    batch_size = batch_size or settings.batch_size
+    
+    logger.info(f"Starting KPIs data pipeline with Prefect (batch_size={batch_size})")
     
     stats = {
         'total_entities': 0,
@@ -865,8 +872,8 @@ if __name__ == "__main__":
     parser.add_argument(
         '--batch-size', 
         type=int, 
-        default=5000, 
-        help='Batch size for bulk operations'
+        default=None, 
+        help=f'Batch size for bulk operations (default: {settings.batch_size})'
     )
     parser.add_argument(
         '--max-concurrent', 

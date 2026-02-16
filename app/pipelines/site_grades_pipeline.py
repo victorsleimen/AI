@@ -19,7 +19,7 @@ Features:
 - Database connection pooling
 """
 
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 from datetime import timedelta
 
 from sqlalchemy import text
@@ -237,14 +237,14 @@ def transform_site_grades_data(
 )
 def load_site_grades_data(
     site_grades_records: List[Dict[str, Any]],
-    batch_size: int = 5000
+    batch_size: Optional[int] = None
 ) -> int:
     """
     Load site grades records into the target database using bulk insert.
     
     Args:
         site_grades_records: List of site grades records to insert
-        batch_size: Number of records per batch
+        batch_size: Number of records per batch (defaults to settings.batch_size)
         
     Returns:
         Number of records inserted
@@ -256,7 +256,10 @@ def load_site_grades_data(
         logger.warning("No site grades records to load")
         return 0
     
-    logger.info(f"Starting bulk insert of {len(site_grades_records)} site grades records")
+    # Use configured batch size if not provided
+    batch_size = batch_size or settings.batch_size
+    
+    logger.info(f"Starting bulk insert of {len(site_grades_records)} site grades records with batch_size={batch_size}")
     
     try:
         with target_db_manager.transaction() as target_session:
@@ -286,7 +289,7 @@ def load_site_grades_data(
     timeout_seconds=3600  # 1 hour timeout
 )
 def run_site_grades_pipeline(
-    batch_size: int = 5000,
+    batch_size: Optional[int] = None,
     skip_table_creation: bool = False
 ) -> Dict[str, Any]:
     """
@@ -300,7 +303,7 @@ def run_site_grades_pipeline(
     5. Load data to target
     
     Args:
-        batch_size: Number of records to process per batch
+        batch_size: Number of records to process per batch (defaults to settings.batch_size)
         skip_table_creation: Skip table creation if already exists
         
     Returns:
@@ -309,7 +312,10 @@ def run_site_grades_pipeline(
     Raises:
         PipelineException: If pipeline execution fails
     """
-    logger.info("Starting site grades data pipeline with Prefect")
+    # Use configured batch size if not provided
+    batch_size = batch_size or settings.batch_size
+    
+    logger.info(f"Starting site grades data pipeline with Prefect (batch_size={batch_size})")
     
     stats = {
         'rows_retrieved': 0,
@@ -385,8 +391,8 @@ if __name__ == "__main__":
     parser.add_argument(
         '--batch-size', 
         type=int, 
-        default=5000, 
-        help='Batch size for bulk operations'
+        default=None, 
+        help=f'Batch size for bulk operations (default: {settings.batch_size})'
     )
     parser.add_argument(
         '--skip-table-creation',

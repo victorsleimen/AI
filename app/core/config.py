@@ -62,6 +62,9 @@ class Settings(BaseSettings):
     db_pool_recycle: int = 3600
     db_pool_pre_ping: bool = True
     
+    # Batch processing configuration
+    batch_size: Optional[int] = None # Number of records to process per batch in ETL pipelines
+    
     # Date range for KPIs data
     start_date: str
     end_date: str
