@@ -1,4 +1,5 @@
-from fastapi import FastAPI, Request, Response, HTTPException, status
+from fastapi import FastAPI, Request, Response, HTTPException, status, BackgroundTasks
+from typing import Any, Callable, Dict, List, Optional
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
@@ -13,6 +14,7 @@ from app.api.schemas import (
     PipelineRequest,
     KPIsPipelineRequest,
     PipelineResponse,
+    TaskResponse
 )
 from app.core.config import settings
 from loguru import logger
@@ -27,6 +29,7 @@ from app.core.monitoring import (
 from app.core.exceptions import BCAIException, handle_exception
 from app.core.database import DatabaseManager
 from app.services.scheduler import start_scheduler, shutdown_scheduler
+from app.core.tasks import task_manager, TaskStatus
 from app.api.v1.anomaly import routes as anomaly_routes
 import time
 import os
@@ -64,22 +67,24 @@ setup_default_alerts(db_manager)
 # ============================================================================
 
 def clear_log_files():
-    """Clear log files on startup."""
+    """Rotate or clear log files based on environment."""
     import pathlib
     
     # Create logs directory if it doesn't exist
     log_dir = pathlib.Path("logs")
     log_dir.mkdir(exist_ok=True)
     
-    log_files = ["logs/app.log", "logs/config.log"]
-    for log_file in log_files:
-        try:
-            if os.path.exists(log_file):
-                with open(log_file, 'w') as f:
-                    f.truncate(0)
-                logger.info(f"Cleared log file: {log_file}")
-        except Exception as e:
-            logger.warning(f"Failed to clear log file {log_file}: {str(e)}")
+    # In production, we should let loguru rotate rather than truncating
+    if settings.debug:
+        log_files = ["logs/app.log", "logs/config.log"]
+        for log_file in log_files:
+            try:
+                if os.path.exists(log_file):
+                    with open(log_file, 'w') as f:
+                        f.truncate(0)
+                    logger.info(f"Cleared log file: {log_file} (Debug mode)")
+            except Exception as e:
+                logger.warning(f"Failed to clear log file {log_file}: {str(e)}")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -122,11 +127,29 @@ async def lifespan(app: FastAPI):
 
 # Initialize FastAPI app with lifespan
 app = FastAPI(
-    title=settings.app_name,
-    debug=settings.debug,
+    title=f"{settings.app_name.upper()} AI API",
+    description="""
+    BCom AI Platform Services for Network Monitoring and Anomaly Detection.
+    
+    ## Features
+    * **Anomaly Detection**: Detect RF and Traffic degradation.
+    * **Correlation Analysis**: Identify root causes for network issues.
+    * **Recommendation Engine**: Actionable insights for network optimization.
+    * **Async Pipelines**: Background data processing for large datasets.
+    """,
     version="1.0.0",
-    description="BCom AI Services",
-    lifespan=lifespan
+    docs_url="/docs",
+    redoc_url="/redoc",
+    openapi_url="/openapi.json",
+    lifespan=lifespan,
+    contact={
+        "name": "BCOM DEV",
+        "url": "https://bcomsat.com",
+        "email": "dev@bcomsat.com",
+    },
+    license_info={
+        "name": "Proprietary",
+    }
 )
 
 # Add rate limit exception handler
@@ -303,7 +326,7 @@ async def general_exception_handler(request: Request, exc: Exception):
 # API Endpoints
 # ============================================================================
 
-@app.get("/")
+@app.get("/", tags=["System"], summary="API Root", include_in_schema=True)
 @limiter.limit("100/minute")
 async def root(request: Request):
     """Root endpoint."""
@@ -315,7 +338,13 @@ async def root(request: Request):
     }
 
 
-@app.get("/health")
+@app.get(
+    "/health", 
+    response_model=HealthCheckResponse,
+    tags=["Monitoring"],
+    summary="General Health Check",
+    description="Check the combined health of all system components including database and external APIs."
+)
 @limiter.limit("200/minute")
 async def health_check(request: Request):
     """Health check endpoint."""
@@ -332,7 +361,12 @@ async def health_check(request: Request):
     )
 
 
-@app.get("/health/db")
+@app.get(
+    "/health/db",
+    tags=["Monitoring"],
+    summary="Database Health Check",
+    description="Verify the connectivity and responsiveness of the target database."
+)
 @limiter.limit("200/minute")
 async def database_health(request: Request):
     """Database health check endpoint."""
@@ -340,14 +374,26 @@ async def database_health(request: Request):
     return result
 
 
-@app.get("/metrics")
+@app.get(
+    "/metrics", 
+    response_model=MetricsResponse,
+    tags=["Monitoring"],
+    summary="System Metrics",
+    description="Retrieve real-time performance metrics and event counters."
+)
 @limiter.limit("100/minute")
 async def metrics(request: Request):
     """Metrics endpoint for monitoring."""
     return metrics_collector.get_all_metrics()
 
 
-@app.get("/alerts")
+@app.get(
+    "/alerts", 
+    response_model=AlertResponse,
+    tags=["Monitoring"],
+    summary="System Alerts",
+    description="Fetch a list of active or resolved system alerts with optional severity filtering."
+)
 @limiter.limit("100/minute")
 async def alerts(request: Request, severity: str = None, limit: int = 100):
     """Get alerts with optional filtering."""
@@ -369,7 +415,12 @@ async def alerts(request: Request, severity: str = None, limit: int = 100):
     }
 
 
-@app.get("/status")
+@app.get(
+    "/status",
+    tags=["Monitoring"],
+    summary="Complete System Status",
+    description="Get a comprehensive overview of system version, health, and recent activities."
+)
 @limiter.limit("100/minute")
 async def system_status(request: Request):
     """Get overall system status."""
@@ -384,116 +435,159 @@ async def favicon():
 
 
 # ============================================================================
+# Task Tracking Endpoints
+# ============================================================================
+
+@app.get(
+    "/api/v1/tasks/{task_id}", 
+    response_model=TaskResponse,
+    tags=["Task Management"],
+    summary="Get Task Status",
+    description="Retrieve the current state, progress, and results of a registered background task."
+)
+@limiter.limit("100/minute")
+async def get_task_status(request: Request, task_id: str):
+    """Get the status of a background task."""
+    task = task_manager.get_task(task_id)
+    if not task:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Task {task_id} not found"
+        )
+    return task.to_dict()
+
+
+# ============================================================================
 # Pipeline Trigger Endpoints
 # ============================================================================
 
-@app.post("/pipeline/entities/run", response_model=PipelineResponse)
+async def run_pipeline_task(task_id: str, pipeline_func: Any, **kwargs):
+    """Wrapper function to run pipeline as a background task."""
+    task_manager.update_task(task_id, TaskStatus.RUNNING)
+    try:
+        result = pipeline_func(**kwargs)
+        task_manager.update_task(task_id, TaskStatus.SUCCESS, result=result)
+    except Exception as e:
+        logger.error(f"Background task failed: {str(e)}")
+        task_manager.update_task(task_id, TaskStatus.FAILED, error=str(e))
+        
+        # Also create a system alert
+        alert_manager.create_alert(
+            severity="error",
+            title=f"Pipeline Task Failed",
+            message=f"Background pipeline execution failed: {str(e)}"
+        )
+
+@app.post(
+    "/pipeline/entities/run", 
+    response_model=PipelineResponse,
+    tags=["Pipelines"],
+    summary="Run Entities Pipeline",
+    description="Trigger the entities data ingestion and synchronization pipeline as a background task."
+)
 @limiter.limit("10/minute")
-async def run_entities_pipeline(request: Request, body: PipelineRequest):
-    """Trigger the entities pipeline."""
+async def run_entities_pipeline_endpoint(
+    request: Request, 
+    body: PipelineRequest, 
+    background_tasks: BackgroundTasks
+):
+    """Trigger the entities pipeline as a background task."""
     from app.pipelines.entities_pipeline import run_entities_pipeline
     
-    logger.info("Entities pipeline triggered via API")
+    logger.info("Entities pipeline triggered via API (Async)")
     
-    try:
-        result = run_entities_pipeline(
-            batch_size=body.batch_size,
-            skip_table_creation=body.skip_table_creation
-        )
-        metrics_collector.increment("pipeline_entities_success")
-        
-        return {
-            "status": "success",
-            "message": "Entities pipeline completed successfully",
-            "result": result
-        }
-    except Exception as e:
-        metrics_collector.increment("pipeline_entities_error")
-        logger.error(f"Entities pipeline failed: {str(e)}")
-        
-        alert_manager.create_alert(
-            severity="error",
-            title="Entities Pipeline Failed",
-            message=f"Entities pipeline execution failed: {str(e)}"
-        )
-        
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Pipeline execution failed: {str(e)}"
-        )
+    task_id = task_manager.create_task("Entities Pipeline")
+    
+    background_tasks.add_task(
+        run_pipeline_task,
+        task_id=task_id,
+        pipeline_func=run_entities_pipeline,
+        batch_size=body.batch_size,
+        skip_table_creation=body.skip_table_creation
+    )
+    
+    metrics_collector.increment("pipeline_entities_triggered")
+    
+    return {
+        "status": "accepted",
+        "message": "Entities pipeline started in background",
+        "task_id": task_id
+    }
 
 
-@app.post("/pipeline/kpis/run", response_model=PipelineResponse)
+@app.post(
+    "/pipeline/kpis/run", 
+    response_model=PipelineResponse,
+    tags=["Pipelines"],
+    summary="Run KPIs Pipeline",
+    description="Trigger the KPI collection and processing pipeline as a background task. This involves fetching data from external APIs."
+)
 @limiter.limit("10/minute")
-async def run_kpis_pipeline(request: Request, body: KPIsPipelineRequest):
-    """Trigger the KPIs pipeline."""
+async def run_kpis_pipeline_endpoint(
+    request: Request, 
+    body: KPIsPipelineRequest, 
+    background_tasks: BackgroundTasks
+):
+    """Trigger the KPIs pipeline as a background task."""
     from app.pipelines.kpis_pipeline import run_kpis_pipeline
     
-    logger.info("KPIs pipeline triggered via API")
+    logger.info("KPIs pipeline triggered via API (Async)")
     
-    try:
-        result = run_kpis_pipeline(
-            batch_size=body.batch_size,
-            max_concurrent_requests=body.max_concurrent_requests,
-            skip_table_creation=body.skip_table_creation
-        )
-        metrics_collector.increment("pipeline_kpis_success")
-        
-        return {
-            "status": "success",
-            "message": "KPIs pipeline completed successfully",
-            "result": result
-        }
-    except Exception as e:
-        metrics_collector.increment("pipeline_kpis_error")
-        logger.error(f"KPIs pipeline failed: {str(e)}")
-        
-        alert_manager.create_alert(
-            severity="error",
-            title="KPIs Pipeline Failed",
-            message=f"KPIs pipeline execution failed: {str(e)}"
-        )
-        
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Pipeline execution failed: {str(e)}"
-        )
+    task_id = task_manager.create_task("KPIs Pipeline")
+    
+    background_tasks.add_task(
+        run_pipeline_task,
+        task_id=task_id,
+        pipeline_func=run_kpis_pipeline,
+        batch_size=body.batch_size,
+        max_concurrent_requests=body.max_concurrent_requests,
+        skip_table_creation=body.skip_table_creation
+    )
+    
+    metrics_collector.increment("pipeline_kpis_triggered")
+    
+    return {
+        "status": "accepted",
+        "message": "KPIs pipeline started in background",
+        "task_id": task_id
+    }
 
 
-@app.post("/pipeline/site_grades/run", response_model=PipelineResponse)
+@app.post(
+    "/pipeline/site_grades/run", 
+    response_model=PipelineResponse,
+    tags=["Pipelines"],
+    summary="Run Site Grades Pipeline",
+    description="Trigger the analytical pipeline that calculates site-level performance grades based on historical KPIs."
+)
 @limiter.limit("10/minute")
-async def run_site_grades_pipeline(request: Request, body: PipelineRequest):
-    """Trigger the site grades pipeline."""
+async def run_site_grades_pipeline_endpoint(
+    request: Request, 
+    body: PipelineRequest, 
+    background_tasks: BackgroundTasks
+):
+    """Trigger the site grades pipeline as a background task."""
     from app.pipelines.site_grades_pipeline import run_site_grades_pipeline
     
-    logger.info("Site grades pipeline triggered via API")
+    logger.info("Site grades pipeline triggered via API (Async)")
     
-    try:
-        result = run_site_grades_pipeline(
-            batch_size=body.batch_size,
-            skip_table_creation=body.skip_table_creation
-        )
-        metrics_collector.increment("pipeline_site_grades_success")
-        
-        return {
-            "status": "success",
-            "message": "Site grades pipeline completed successfully",
-            "result": result
-        }
-    except Exception as e:
-        metrics_collector.increment("pipeline_site_grades_error")
-        logger.error(f"Site grades pipeline failed: {str(e)}")
-        
-        alert_manager.create_alert(
-            severity="error",
-            title="Site Grades Pipeline Failed",
-            message=f"Site grades pipeline execution failed: {str(e)}"
-        )
-        
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Pipeline execution failed: {str(e)}"
-        )
+    task_id = task_manager.create_task("Site Grades Pipeline")
+    
+    background_tasks.add_task(
+        run_pipeline_task,
+        task_id=task_id,
+        pipeline_func=run_site_grades_pipeline,
+        batch_size=body.batch_size,
+        skip_table_creation=body.skip_table_creation
+    )
+    
+    metrics_collector.increment("pipeline_site_grades_triggered")
+    
+    return {
+        "status": "accepted",
+        "message": "Site grades pipeline started in background",
+        "task_id": task_id
+    }
 
 
 if __name__ == "__main__":

@@ -55,11 +55,11 @@ class RecommendationEngine:
     - Provides actionable recommendations
     """
     
-    # Thresholds (from notebook)
-    GRADE_THRESHOLD = 7.0  # Grade < 7.0 needs recommendation
-    CRITICAL_GRADE = 6.0   # Grade < 6.0 is critical
-    
     def __init__(self):
+        # Thresholds from settings
+        self.GRADE_THRESHOLD = settings.grade_warning_threshold
+        self.CRITICAL_GRADE = settings.grade_critical_threshold
+        
         self.db_manager = DatabaseManager.get_instance(
             "recommendation_engine",
             database_url=settings.target_database_url,
@@ -186,19 +186,19 @@ class RecommendationEngine:
             else:
                 reasons.append(f"Below threshold grade: {grade:.1f}")
             
-            if row.get('availability', 1.0) < 0.95:
+            if row.get('availability', 1.0) < settings.availability_threshold:
                 reasons.append(f"Low availability: {row['availability']:.1%}")
             
-            if row.get('performance', 1.0) < 0.8:
+            if row.get('performance', 1.0) < settings.performance_threshold:
                 reasons.append(f"Low performance: {row['performance']:.1%}")
             
-            if row.get('congestion', 0) > 0.5:
+            if row.get('congestion', 0) > settings.congestion_threshold:
                 reasons.append(f"High congestion: {row['congestion']:.1%}")
             
-            if row.get('ib_degradation', 0) > 0.2:
+            if row.get('ib_degradation', 0) > settings.ib_degradation_threshold:
                 reasons.append(f"Inbound degradation: {row['ib_degradation']:.1%}")
             
-            if row.get('ob_degradation', 0) > 0.2:
+            if row.get('ob_degradation', 0) > settings.ob_degradation_threshold:
                 reasons.append(f"Outbound degradation: {row['ob_degradation']:.1%}")
             
             # Generate recommended actions based on issues
@@ -238,38 +238,38 @@ class RecommendationEngine:
         
         # Availability actions
         availability = row.get('availability', 1.0)
-        if availability < 0.95:
+        if availability < settings.availability_threshold:
             actions.append("Investigate uptime issues and connectivity problems")
         
         # Performance actions
         performance = row.get('performance', 1.0)
-        if performance < 0.8:
+        if performance < settings.performance_threshold:
             actions.append("Analyze throughput and bandwidth utilization")
             actions.append("Consider bandwidth upgrade if consistently high demand")
         
         # Congestion actions
         congestion = row.get('congestion', 0)
-        if congestion > 0.5:
+        if congestion > settings.congestion_threshold:
             actions.append("Review traffic patterns and consider QoS implementation")
             actions.append("Evaluate network capacity planning")
         
         # Degradation actions
         ib_deg = row.get('ib_degradation', 0)
         ob_deg = row.get('ob_degradation', 0)
-        if ib_deg > 0.2 or ob_deg > 0.2:
+        if ib_deg > settings.ib_degradation_threshold or ob_deg > settings.ob_degradation_threshold:
             actions.append("Check for antenna misalignment")
             actions.append("Verify RF signal quality and equipment health")
         
         # Instability actions
         ib_inst = row.get('ib_instability', 0)
         ob_inst = row.get('ob_instability', 0)
-        if ib_inst > 0.3 or ob_inst > 0.3:
+        if ib_inst > settings.instability_threshold or ob_inst > settings.instability_threshold:
             actions.append("Investigate signal instability sources")
             actions.append("Check for interference or environmental factors")
         
         # Latency actions
         latency = row.get('latency', 0)
-        if latency > 600:
+        if latency > settings.latency_threshold:
             actions.append("Review latency-critical applications")
             actions.append("Consider network optimization or different route")
         
@@ -360,7 +360,7 @@ def get_link_recommendations(
     row = link_data.iloc[0]
     grade = row.get('grade', 10.0)
     
-    needs_rec = grade < RecommendationEngine.GRADE_THRESHOLD
+    needs_rec = grade < engine.GRADE_THRESHOLD
     
     return {
         'link_id': link_id,

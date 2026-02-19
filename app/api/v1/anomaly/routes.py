@@ -189,7 +189,12 @@ router = APIRouter(prefix="/anomaly", tags=["Anomaly Detection"])
 
 # ============== Degradation Detection Endpoints ==============
 
-@router.post("/degradation/network", response_model=DegradationResponse)
+@router.post(
+    "/degradation/network", 
+    response_model=DegradationResponse,
+    summary="Detect Network Degradation",
+    description="Analyze RF and Traffic metrics at the network level to identify wide-spread degradation patterns."
+)
 async def detect_network_degradation(request: DegradationRequest):
     """
     Detect RF/Traffic degradation at network level.
@@ -238,7 +243,12 @@ async def detect_network_degradation(request: DegradationRequest):
         )
 
 
-@router.post("/degradation/hub", response_model=DegradationResponse)
+@router.post(
+    "/degradation/hub", 
+    response_model=DegradationResponse,
+    summary="Detect Hub Degradation",
+    description="Identify performance issues related specifically to hub antenna systems and alignment."
+)
 async def detect_hub_degradation(request: DegradationRequest):
     """
     Detect RF/Traffic degradation at hub antenna level.
@@ -281,7 +291,12 @@ async def detect_hub_degradation(request: DegradationRequest):
         )
 
 
-@router.post("/degradation/satellite", response_model=DegradationResponse)
+@router.post(
+    "/degradation/satellite", 
+    response_model=DegradationResponse,
+    summary="Detect Satellite Degradation",
+    description="Analyze performance metrics for links on a specific satellite to identify transponder or coverage issues."
+)
 async def detect_satellite_degradation(request: DegradationRequest):
     """
     Detect RF/Traffic degradation at satellite level.
@@ -326,7 +341,12 @@ async def detect_satellite_degradation(request: DegradationRequest):
 
 # ============== Antenna Misalignment Endpoints ==============
 
-@router.post("/antenna/misalignment", response_model=AntennaMisalignmentResponse)
+@router.post(
+    "/antenna/misalignment", 
+    response_model=AntennaMisalignmentResponse,
+    summary="Detect Link Antenna Misalignment",
+    description="Correlate inbound and outbound degradation to identify potential antenna pointing issues for a specific link."
+)
 async def detect_antenna_misalignment(request: AntennaMisalignmentRequest):
     """
     Detect potential antenna misalignment.
@@ -372,7 +392,11 @@ async def detect_antenna_misalignment(request: AntennaMisalignmentRequest):
         )
 
 
-@router.post("/antenna/batch-scan")
+@router.post(
+    "/antenna/batch-scan",
+    summary="Batch Scan Antenna Misalignment",
+    description="Scan all links within a network to identify those with horizontal/vertical pointing anomalies."
+)
 async def scan_antenna_misalignment(
     network_id: int = Query(..., description="Network ID to scan"),
     time_window_hours: int = Query(24, ge=1, le=168),
@@ -414,7 +438,12 @@ async def scan_antenna_misalignment(
 
 # ============== Satellite Analysis Endpoints ==============
 
-@router.post("/satellite/interference", response_model=SatelliteAnalysisResponse)
+@router.post(
+    "/satellite/interference", 
+    response_model=SatelliteAnalysisResponse,
+    summary="Detect Satellite Interference",
+    description="Identify external noise or overlapping signal interference affecting satellite reception."
+)
 async def detect_satellite_interference(request: SatelliteAnalysisRequest):
     """
     Detect potential satellite interference.
@@ -454,7 +483,12 @@ async def detect_satellite_interference(request: SatelliteAnalysisRequest):
         )
 
 
-@router.post("/satellite/underperformance", response_model=SatelliteAnalysisResponse)
+@router.post(
+    "/satellite/underperformance", 
+    response_model=SatelliteAnalysisResponse,
+    summary="Detect Satellite Underperformance",
+    description="Analyze if a satellite is meeting its expected throughput and availability service levels."
+)
 async def detect_satellite_underperformance(request: SatelliteAnalysisRequest):
     """
     Detect satellite underperformance.
@@ -496,7 +530,12 @@ async def detect_satellite_underperformance(request: SatelliteAnalysisRequest):
 
 # ============== Equipment Health Endpoints ==============
 
-@router.post("/equipment/health", response_model=EquipmentHealthResponse)
+@router.post(
+    "/equipment/health", 
+    response_model=EquipmentHealthResponse,
+    summary="Analyze Equipment Health",
+    description="Verify hardware-specific metrics to identify failing modems, BUCs, or LNBs."
+)
 async def analyze_equipment_health(request: EquipmentHealthRequest):
     """
     Analyze equipment/hardware health.
@@ -530,7 +569,11 @@ async def analyze_equipment_health(request: EquipmentHealthRequest):
 
 # ============== Correlation Analysis Endpoints (From Notebooks) ==============
 
-@router.post("/correlation/network")
+@router.post(
+    "/correlation/network",
+    summary="Correlate Network Degradation",
+    description="Identify network-wide issues by correlating degradation across multiple hubs or satellites."
+)
 async def correlate_network(request: CorrelationNetworkRequest):
     """
     Correlate network-level RF/Traffic degradation with equipment/hardware issues.
@@ -568,7 +611,11 @@ async def correlate_network(request: CorrelationNetworkRequest):
         )
 
 
-@router.post("/correlation/hub")
+@router.post(
+    "/correlation/hub",
+    summary="Correlate Hub Degradation",
+    description="Analyze sites sharing a hub antenna to distinguish between individual equipment failure and common-mode antenna/alignment issues."
+)
 async def correlate_hub(request: CorrelationHubRequest):
     """
     Correlate hub antenna RF/Traffic degradation with alignment/hardware issues.
@@ -605,7 +652,11 @@ async def correlate_hub(request: CorrelationHubRequest):
         )
 
 
-@router.post("/correlation/satellite")
+@router.post(
+    "/correlation/satellite",
+    summary="Correlate Satellite Degradation",
+    description="Analyze sites sharing a satellite transponder to identify wide-area interference or payload performance issues."
+)
 async def correlate_satellite(request: CorrelationSatelliteRequest):
     """
     Correlate satellite-level RF/Traffic degradation with interference/performance.
@@ -642,7 +693,11 @@ async def correlate_satellite(request: CorrelationSatelliteRequest):
         )
 
 
-@router.post("/correlation/link/misalignment")
+@router.post(
+    "/correlation/link/misalignment",
+    summary="Advanced Link Misalignment Check",
+    description="Performs cross-metric correlation (RF vs Traffic) to confirm antenna pointing errors for a single link."
+)
 async def correlate_link_misalignment(request: CorrelationLinkMisalignmentRequest):
     """
     Detect antenna misalignment from bidirectional RF degradation.
@@ -687,7 +742,11 @@ async def correlate_link_misalignment(request: CorrelationLinkMisalignmentReques
 
 # ============== Recommendation Endpoints (From Notebook) ==============
 
-@router.post("/recommendations/link/{link_id}")
+@router.post(
+    "/recommendations/link/{link_id}",
+    summary="Get Link Recommendation",
+    description="Identify optimization opportunities for a specific link using the gradient boosting recommendation model."
+)
 async def get_recommendation_for_link(link_id: int):
     """
     Get recommendations for a specific link.
@@ -713,7 +772,11 @@ async def get_recommendation_for_link(link_id: int):
         )
 
 
-@router.post("/recommendations/network/{network_id}")
+@router.post(
+    "/recommendations/network/{network_id}",
+    summary="Get Network Recommendations",
+    description="Generate a prioritized list of performance optimizations for all links within a specific network."
+)
 async def get_network_recommendations(
     network_id: int,
     min_priority: str = Query("low", description="Minimum priority: low, medium, high, critical")
@@ -768,7 +831,11 @@ async def get_network_recommendations(
         )
 
 
-@router.get("/recommendations/customer/{customer_id}/improvement-plan")
+@router.get(
+    "/recommendations/customer/{customer_id}/improvement-plan",
+    summary="Get Customer Improvement Plan",
+    description="Generate a high-level strategic plan for network improvements across all service areas for a customer."
+)
 async def get_customer_improvement_plan(
     customer_id: int,
     network_id: Optional[int] = Query(None, description="Optional network ID to filter")
@@ -803,7 +870,12 @@ async def get_customer_improvement_plan(
 
 # ============== Full Diagnosis Endpoints ==============
 
-@router.post("/diagnose", response_model=DiagnosisResponse)
+@router.post(
+    "/diagnose", 
+    response_model=DiagnosisResponse,
+    summary="Full Network/Link Diagnosis",
+    description="Execute a comprehensive diagnostic suite combining all anomaly detection and correlation modules."
+)
 async def run_diagnosis(request: DiagnosisRequest):
     """
     Run complete network diagnosis.
@@ -840,7 +912,11 @@ async def run_diagnosis(request: DiagnosisRequest):
         )
 
 
-@router.get("/summary/{network_id}")
+@router.get(
+    "/summary/{network_id}",
+    summary="Get Network Health Summary",
+    description="Retrieve a succinct overview of network health, including the percentage of affected links."
+)
 async def get_network_summary(
     network_id: int,
     time_window_hours: int = Query(24, ge=1, le=168)

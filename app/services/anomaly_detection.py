@@ -129,16 +129,15 @@ class DegradationDetector:
     Detects RF/Traffic degradation at network, hub, and satellite levels.
     """
     
-    # Thresholds for degradation levels
-    DEGRADATION_THRESHOLDS = {
-        DegradationLevel.NORMAL: 0.0,
-        DegradationLevel.LOW: 0.05,
-        DegradationLevel.MEDIUM: 0.15,
-        DegradationLevel.HIGH: 0.30,
-        DegradationLevel.CRITICAL: 0.50
-    }
-    
+    # Thresholds for degradation levels (now from settings)
     def __init__(self):
+        self.DEGRADATION_THRESHOLDS = {
+            DegradationLevel.NORMAL: 0.0,
+            DegradationLevel.LOW: 0.05,
+            DegradationLevel.MEDIUM: 0.15,
+            DegradationLevel.HIGH: settings.ib_degradation_threshold,
+            DegradationLevel.CRITICAL: settings.grade_critical_threshold / 10.0 if settings.grade_critical_threshold > 1.0 else 0.5
+        }
         self.db_manager = DatabaseManager.get_instance(
             "ml_detection",
             database_url=settings.target_database_url,
@@ -197,11 +196,15 @@ class DegradationDetector:
         self,
         start_date: Optional[datetime] = None,
         end_date: Optional[datetime] = None,
-        network_id: Optional[int] = None
+        link_id: Optional[int] = None
     ) -> pd.DataFrame:
-        """Fetch site grades data with optional filters."""
-        query = "SELECT * FROM site_grades WHERE 1=1"
-        params = {}
+        """Fetch site grades data with filters."""
+        query = """
+            SELECT "linkId", timestamp, availability, ibDegradation, obDegradation, 
+                   ibInstability, obInstability, performance, congestion, latency 
+            FROM site_grades WHERE 1=1
+        """
+        params: Dict[str, Any] = {}
         
         if start_date:
             query += " AND timestamp >= :start_date"
@@ -209,15 +212,15 @@ class DegradationDetector:
         if end_date:
             query += " AND timestamp <= :end_date"
             params['end_date'] = end_date
+        if link_id:
+            query += ' AND "linkId" = :link_id'
+            params['link_id'] = link_id
         
         query += " ORDER BY timestamp DESC"
         
         try:
             with self.db_manager.get_session() as session:
-                result = session.execute(
-                    f"SELECT * FROM site_grades",
-                    {}
-                )
+                result = session.execute(text(query), params)
                 rows = result.fetchall()
                 columns = result.keys()
             
@@ -232,8 +235,9 @@ class DegradationDetector:
     def get_entities_data(self) -> pd.DataFrame:
         """Fetch entities data."""
         try:
+            query = 'SELECT "linkId", "networkId", "networkName", "siteName" FROM entities'
             with self.db_manager.get_session() as session:
-                result = session.execute("SELECT * FROM entities", {})
+                result = session.execute(text(query), {})
                 rows = result.fetchall()
                 columns = result.keys()
             

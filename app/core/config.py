@@ -98,6 +98,17 @@ class Settings(BaseSettings):
     cors_origins: list[str] = ["*"]  # Configure appropriately for production
     trusted_hosts: list[str] = ["*"]  # Configure appropriately for production
     
+    # Analytical thresholds
+    grade_warning_threshold: float = 7.0
+    grade_critical_threshold: float = 6.0
+    ib_degradation_threshold: float = 0.2
+    ob_degradation_threshold: float = 0.2
+    instability_threshold: float = 0.3
+    availability_threshold: float = 0.95
+    performance_threshold: float = 0.8
+    congestion_threshold: float = 0.5
+    latency_threshold: float = 600.0  # ms
+    
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         logger.info("Configuration loaded successfully")

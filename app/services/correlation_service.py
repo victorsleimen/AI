@@ -80,14 +80,14 @@ class RFDegradationCorrelator:
     4. Detect bidirectional degradation -> antenna misalignment
     """
     
-    # Thresholds (from notebook)
-    CRITICAL_THRESHOLD = 6.0  # Grade < 6.0
-    WARNING_THRESHOLD = 7.0    # Grade < 7.0
-    IB_DEGRADATION_THRESHOLD = 0.2
-    OB_DEGRADATION_THRESHOLD = 0.2
-    INSTABILITY_THRESHOLD = 0.3
-    
     def __init__(self):
+        # Thresholds from settings
+        self.CRITICAL_THRESHOLD = settings.grade_critical_threshold
+        self.WARNING_THRESHOLD = settings.grade_warning_threshold
+        self.IB_DEGRADATION_THRESHOLD = settings.ib_degradation_threshold
+        self.OB_DEGRADATION_THRESHOLD = settings.ob_degradation_threshold
+        self.INSTABILITY_THRESHOLD = settings.instability_threshold
+        
         self.db_manager = DatabaseManager.get_instance(
             "rf_correlation",
             database_url=settings.target_database_url,

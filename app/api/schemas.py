@@ -45,7 +45,20 @@ class PipelineResponse(BaseModel):
     """Base response model for pipeline operations."""
     status: str
     message: str
+    task_id: Optional[str] = None
     result: Optional[Dict[str, Any]] = None
+
+
+class TaskResponse(BaseModel):
+    """Response model for task status tracking."""
+    task_id: str
+    name: str
+    status: str
+    start_time: float
+    end_time: Optional[float] = None
+    duration: float
+    result: Optional[Any] = None
+    error: Optional[str] = None
 
 
 class ErrorResponse(BaseModel):

@@ -58,11 +58,11 @@ class SecurityHeaders:
                 f"{'; preload' if preload else ''}"
             ),
             
-            # Content-Security-Policy
+            # Content-Security-Policy (Allowing Swagger CDNs)
             "Content-Security-Policy": csp or (
                 "default-src 'self'; "
-                "script-src 'self' 'unsafe-inline' 'unsafe-eval'; "
-                "style-src 'self' 'unsafe-inline'; "
+                "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://cdn.jsdelivr.net; "
+                "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
                 "img-src 'self' data: https:; "
                 "font-src 'self' data:; "
                 "connect-src 'self'; "

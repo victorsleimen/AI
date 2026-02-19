@@ -6,8 +6,15 @@ from app.core.config import settings
 from sqlalchemy import create_engine, text
 from loguru import logger
 
-def refresh_database():
+def refresh_database(force: bool = False):
     """Truncate and vacuum all tables in the target database."""
+    if not force and not settings.debug:
+        logger.warning("Attempted to refresh database in non-debug environment without force flag")
+        confirm = input("Are you sure you want to TRUNCATE ALL TABLES? (y/N): ")
+        if confirm.lower() != 'y':
+            logger.info("Database refresh cancelled by user")
+            return
+
     target_database_url = settings.target_database_url
     engine = create_engine(target_database_url)
     
