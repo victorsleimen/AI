@@ -9,6 +9,11 @@ from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
 from contextlib import asynccontextmanager
+from app.api.schemas import (
+    PipelineRequest,
+    KPIsPipelineRequest,
+    PipelineResponse,
+)
 from app.core.config import settings
 from loguru import logger
 from app.core.security import SecurityHeaders
@@ -22,6 +27,7 @@ from app.core.monitoring import (
 from app.core.exceptions import BCAIException, handle_exception
 from app.core.database import DatabaseManager
 from app.services.scheduler import start_scheduler, shutdown_scheduler
+from app.api.v1.anomaly import routes as anomaly_routes
 import time
 import os
 
@@ -59,6 +65,12 @@ setup_default_alerts(db_manager)
 
 def clear_log_files():
     """Clear log files on startup."""
+    import pathlib
+    
+    # Create logs directory if it doesn't exist
+    log_dir = pathlib.Path("logs")
+    log_dir.mkdir(exist_ok=True)
+    
     log_files = ["logs/app.log", "logs/config.log"]
     for log_file in log_files:
         try:
@@ -129,7 +141,7 @@ app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 # CORS Middleware
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # Configure appropriately for production
+    allow_origins=settings.cors_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -141,8 +153,11 @@ app.add_middleware(GZipMiddleware, minimum_size=1000)
 # Trusted Host Middleware (prevents Host header attacks)
 app.add_middleware(
     TrustedHostMiddleware,
-    allowed_hosts=["*"]  # Configure appropriately for production
+    allowed_hosts=settings.trusted_hosts
 )
+
+# Register API routers
+app.include_router(anomaly_routes.router, prefix="/api/v1")
 
 
 # ============================================================================
@@ -372,16 +387,19 @@ async def favicon():
 # Pipeline Trigger Endpoints
 # ============================================================================
 
-@app.post("/pipeline/entities/run")
+@app.post("/pipeline/entities/run", response_model=PipelineResponse)
 @limiter.limit("10/minute")
-async def run_entities_pipeline(request: Request):
+async def run_entities_pipeline(request: Request, body: PipelineRequest):
     """Trigger the entities pipeline."""
     from app.pipelines.entities_pipeline import run_entities_pipeline
     
     logger.info("Entities pipeline triggered via API")
     
     try:
-        result = run_entities_pipeline()
+        result = run_entities_pipeline(
+            batch_size=body.batch_size,
+            skip_table_creation=body.skip_table_creation
+        )
         metrics_collector.increment("pipeline_entities_success")
         
         return {
@@ -405,16 +423,20 @@ async def run_entities_pipeline(request: Request):
         )
 
 
-@app.post("/pipeline/kpis/run")
+@app.post("/pipeline/kpis/run", response_model=PipelineResponse)
 @limiter.limit("10/minute")
-async def run_kpis_pipeline(request: Request):
+async def run_kpis_pipeline(request: Request, body: KPIsPipelineRequest):
     """Trigger the KPIs pipeline."""
     from app.pipelines.kpis_pipeline import run_kpis_pipeline
     
     logger.info("KPIs pipeline triggered via API")
     
     try:
-        result = run_kpis_pipeline()
+        result = run_kpis_pipeline(
+            batch_size=body.batch_size,
+            max_concurrent_requests=body.max_concurrent_requests,
+            skip_table_creation=body.skip_table_creation
+        )
         metrics_collector.increment("pipeline_kpis_success")
         
         return {
@@ -438,16 +460,19 @@ async def run_kpis_pipeline(request: Request):
         )
 
 
-@app.post("/pipeline/site_grades/run")
+@app.post("/pipeline/site_grades/run", response_model=PipelineResponse)
 @limiter.limit("10/minute")
-async def run_site_grades_pipeline(request: Request):
+async def run_site_grades_pipeline(request: Request, body: PipelineRequest):
     """Trigger the site grades pipeline."""
     from app.pipelines.site_grades_pipeline import run_site_grades_pipeline
     
     logger.info("Site grades pipeline triggered via API")
     
     try:
-        result = run_site_grades_pipeline()
+        result = run_site_grades_pipeline(
+            batch_size=body.batch_size,
+            skip_table_creation=body.skip_table_creation
+        )
         metrics_collector.increment("pipeline_site_grades_success")
         
         return {

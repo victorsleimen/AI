@@ -233,18 +233,22 @@ class RateLimiter:
 
 def create_ssl_session(
     timeout: int = 30,
-    max_retries: int = 3
+    max_retries: int = 3,
+    verify_ssl: bool = None
 ) -> requests.Session:
     """
-    Create a requests session with SSL verification disabled for development.
+    Create a requests session with SSL verification configuration.
     
     Args:
         timeout: Request timeout in seconds
         max_retries: Maximum number of retries
+        verify_ssl: SSL verification (defaults to settings.ssl_verify)
         
     Returns:
         Configured requests Session object
     """
+    from app.core.config import settings
+    
     session = requests.Session()
     
     # Configure retry strategy
@@ -258,9 +262,16 @@ def create_ssl_session(
     session.mount("https://", adapter)
     session.mount("http://", adapter)
     
-    # Disable SSL verification for development
-    session.verify = False
-    logger.info("SSL verification is DISABLED for development")
+    # Use SSL verification from settings (default to True for security)
+    if verify_ssl is None:
+        verify_ssl = settings.ssl_verify
+    
+    session.verify = verify_ssl
+    
+    if not verify_ssl:
+        logger.warning("SSL verification is DISABLED - this is insecure for production!")
+    else:
+        logger.info("SSL verification is enabled")
     
     # Set default timeout
     session.timeout = timeout

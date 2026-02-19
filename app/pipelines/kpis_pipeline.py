@@ -52,8 +52,9 @@ engine = create_engine(
 )
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
-# Initialize database manager
-db_manager = DatabaseManager(
+# Initialize database manager (using singleton pattern)
+db_manager = DatabaseManager.get_instance(
+    "kpis_target",
     database_url=target_database_url,
     pool_size=settings.db_pool_size,
     max_overflow=settings.db_max_overflow,

@@ -1,0 +1,876 @@
+"""
+API Routes for Network Anomaly Detection and Diagnosis
+
+Provides endpoints for:
+1. RF/Traffic degradation detection
+2. Equipment/hardware degradation analysis
+3. Antenna misalignment detection
+4. Satellite interference detection
+5. Correlation analysis (network, hub, satellite)
+6. Recommendations for link optimization
+"""
+
+from fastapi import APIRouter, HTTPException, Query, status
+from typing import Optional, List
+from datetime import datetime, timedelta
+from pydantic import BaseModel, Field
+
+from app.services.anomaly_detection import (
+    DegradationDetector,
+    EquipmentDegradationDetector,
+    AntennaMisalignmentDetector,
+    SatelliteAnalyzer,
+    NetworkDiagnosisEngine,
+    run_full_diagnostic,
+    DegradationLevel,
+    AnomalyType,
+    DegradationMetrics
+)
+
+from app.services.correlation_service import (
+    correlate_network_degradation,
+    correlate_hub_degradation,
+    correlate_satellite_degradation,
+    detect_link_antenna_misalignment,
+    RFDegradationCorrelator
+)
+
+from app.services.recommendation_service import (
+    RecommendationEngine,
+    get_link_recommendations,
+    RecommendationPriority
+)
+
+from loguru import logger
+
+
+# ============== Request/Response Models ==============
+
+class DegradationRequest(BaseModel):
+    """Request model for degradation detection."""
+    network_id: Optional[int] = Field(None, description="Network ID to analyze")
+    hub_id: Optional[int] = Field(None, description="Hub ID to analyze")
+    satellite_id: Optional[int] = Field(None, description="Satellite ID to analyze")
+    link_id: Optional[int] = Field(None, description="Specific link ID to analyze")
+    time_window_hours: int = Field(24, ge=1, le=168, description="Analysis time window in hours")
+
+
+class DegradationResponse(BaseModel):
+    """Response model for degradation detection."""
+    status: str
+    analysis_type: str
+    results: List[dict]
+    summary: dict
+    timestamp: datetime
+
+
+class DiagnosisRequest(BaseModel):
+    """Request model for full diagnosis."""
+    network_id: Optional[int] = Field(None, description="Network ID to diagnose")
+    link_id: Optional[int] = Field(None, description="Specific link ID to diagnose")
+    time_window_hours: int = Field(24, ge=1, le=168, description="Analysis time window")
+
+
+class DiagnosisResponse(BaseModel):
+    """Response model for diagnosis."""
+    status: str
+    diagnosis: dict
+    timestamp: datetime
+
+
+class AntennaMisalignmentRequest(BaseModel):
+    """Request model for antenna misalignment detection."""
+    link_id: int = Field(..., description="Link ID to analyze")
+    time_window_hours: int = Field(24, ge=1, le=168, description="Analysis time window")
+
+
+class AntennaMisalignmentResponse(BaseModel):
+    """Response model for antenna misalignment."""
+    is_misaligned: bool
+    confidence: float
+    evidence: List[str]
+    ib_degradation: float
+    ob_degradation: float
+    recommendations: List[str]
+    timestamp: datetime
+
+
+class SatelliteAnalysisRequest(BaseModel):
+    """Request model for satellite analysis."""
+    satellite_id: int = Field(..., description="Satellite ID to analyze")
+    analysis_type: str = Field(..., description="Type: 'interference' or 'underperformance'")
+    time_window_hours: int = Field(24, ge=1, le=168)
+
+
+class SatelliteAnalysisResponse(BaseModel):
+    """Response model for satellite analysis."""
+    satellite_id: int
+    analysis_type: str
+    has_issue: bool
+    confidence: float
+    details: dict
+    recommendations: List[str]
+    timestamp: datetime
+
+
+class EquipmentHealthRequest(BaseModel):
+    """Request model for equipment health analysis."""
+    network_id: Optional[int] = Field(None, description="Network ID")
+    link_id: Optional[int] = Field(None, description="Specific link ID")
+    time_window_hours: int = Field(24, ge=1, le=168)
+
+
+class EquipmentHealthResponse(BaseModel):
+    """Response model for equipment health."""
+    status: str
+    links_analyzed: int
+    issues_found: List[dict]
+    timestamp: datetime
+
+
+# ============== Correlation Request/Response Models ==============
+
+class CorrelationNetworkRequest(BaseModel):
+    """Request for network correlation analysis."""
+    network_id: int = Field(..., description="Network ID to analyze")
+    time_window_hours: int = Field(24, ge=1, le=168, description="Analysis time window")
+
+
+class CorrelationHubRequest(BaseModel):
+    """Request for hub antenna correlation analysis."""
+    hub_id: int = Field(..., description="Hub ID to analyze")
+    time_window_hours: int = Field(24, ge=1, le=168, description="Analysis time window")
+
+
+class CorrelationSatelliteRequest(BaseModel):
+    """Request for satellite correlation analysis."""
+    satellite_id: int = Field(..., description="Satellite ID to analyze")
+    time_window_hours: int = Field(24, ge=1, le=168, description="Analysis time window")
+
+
+class CorrelationLinkMisalignmentRequest(BaseModel):
+    """Request for link-level antenna misalignment detection."""
+    link_id: int = Field(..., description="Link ID to analyze")
+    time_window_hours: int = Field(24, ge=1, le=168, description="Analysis time window")
+
+
+# ============== Recommendation Request/Response Models ==============
+
+class RecommendationRequest(BaseModel):
+    """Request for link recommendations."""
+    network_id: Optional[int] = Field(None, description="Network ID to filter")
+    customer_id: Optional[int] = Field(None, description="Customer ID to filter")
+    min_priority: str = Field("low", description="Minimum priority level")
+
+
+class LinkRecommendation(BaseModel):
+    """Response for a single link recommendation."""
+    link_id: int
+    link_name: str
+    network_name: str
+    current_grade: float
+    priority: str
+    reasons: List[str]
+    recommended_actions: List[str]
+
+
+class RecommendationResponse(BaseModel):
+    """Response for recommendations."""
+    status: str
+    total_recommendations: int
+    recommendations: List[dict]
+    timestamp: datetime
+
+
+# ============== API Router ==============
+
+router = APIRouter(prefix="/anomaly", tags=["Anomaly Detection"])
+
+
+# ============== Degradation Detection Endpoints ==============
+
+@router.post("/degradation/network", response_model=DegradationResponse)
+async def detect_network_degradation(request: DegradationRequest):
+    """
+    Detect RF/Traffic degradation at network level.
+    
+    Identifies network-wide degradation patterns that may indicate:
+    - Equipment/hardware issues
+    - Network congestion
+    - Infrastructure problems
+    """
+    if not request.network_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="network_id is required"
+        )
+    
+    try:
+        detector = DegradationDetector()
+        results = detector.detect_network_degradation(
+            network_id=request.network_id,
+            time_window_hours=request.time_window_hours
+        )
+        
+        # Count degradation levels
+        summary = {
+            'total_links': len(results),
+            'critical': len([r for r in results if r.degradation_level == DegradationLevel.CRITICAL]),
+            'high': len([r for r in results if r.degradation_level == DegradationLevel.HIGH]),
+            'medium': len([r for r in results if r.degradation_level == DegradationLevel.MEDIUM]),
+            'low': len([r for r in results if r.degradation_level == DegradationLevel.LOW]),
+            'normal': len([r for r in results if r.degradation_level == DegradationLevel.NORMAL])
+        }
+        
+        return DegradationResponse(
+            status="success",
+            analysis_type="network_degradation",
+            results=[r.__dict__ for r in results],
+            summary=summary,
+            timestamp=datetime.now()
+        )
+        
+    except Exception as e:
+        logger.error(f"Error detecting network degradation: {str(e)}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Analysis failed: {str(e)}"
+        )
+
+
+@router.post("/degradation/hub", response_model=DegradationResponse)
+async def detect_hub_degradation(request: DegradationRequest):
+    """
+    Detect RF/Traffic degradation at hub antenna level.
+    
+    Identifies hub-level degradation that may indicate:
+    - Antenna alignment issues
+    - Equipment/hardware degradation
+    - Hub antenna problems
+    """
+    if not request.hub_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="hub_id is required"
+        )
+    
+    try:
+        detector = DegradationDetector()
+        results = detector.detect_hub_degradation(
+            hub_id=request.hub_id,
+            time_window_hours=request.time_window_hours
+        )
+        
+        summary = {
+            'total_links': len(results),
+            'affected': len([r for r in results if r.degradation_level != DegradationLevel.NORMAL])
+        }
+        
+        return DegradationResponse(
+            status="success",
+            analysis_type="hub_degradation",
+            results=[r.__dict__ for r in results],
+            summary=summary,
+            timestamp=datetime.now()
+        )
+        
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Analysis failed: {str(e)}"
+        )
+
+
+@router.post("/degradation/satellite", response_model=DegradationResponse)
+async def detect_satellite_degradation(request: DegradationRequest):
+    """
+    Detect RF/Traffic degradation at satellite level.
+    
+    Identifies satellite-level degradation that may indicate:
+    - Satellite interference
+    - Satellite underperformance
+    - Transponder issues
+    """
+    if not request.satellite_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="satellite_id is required"
+        )
+    
+    try:
+        detector = DegradationDetector()
+        results = detector.detect_satellite_degradation(
+            satellite_id=request.satellite_id,
+            time_window_hours=request.time_window_hours
+        )
+        
+        summary = {
+            'total_links': len(results),
+            'affected': len([r for r in results if r.degradation_level != DegradationLevel.NORMAL])
+        }
+        
+        return DegradationResponse(
+            status="success",
+            analysis_type="satellite_degradation",
+            results=[r.__dict__ for r in results],
+            summary=summary,
+            timestamp=datetime.now()
+        )
+        
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Analysis failed: {str(e)}"
+        )
+
+
+# ============== Antenna Misalignment Endpoints ==============
+
+@router.post("/antenna/misalignment", response_model=AntennaMisalignmentResponse)
+async def detect_antenna_misalignment(request: AntennaMisalignmentRequest):
+    """
+    Detect potential antenna misalignment.
+    
+    Analyzes both inbound and outbound degradation patterns to identify
+    antenna misalignment issues. High confidence indicates both directions
+    show correlated degradation patterns.
+    
+    Rule: If RF outbound AND inbound both show degradation -> potential antenna misalignment
+    """
+    try:
+        detector = AntennaMisalignmentDetector()
+        result = detector.detect_misalignment(
+            link_id=request.link_id,
+            time_window_hours=request.time_window_hours
+        )
+        
+        # Generate recommendations
+        recommendations = []
+        if result.get('is_misaligned'):
+            recommendations = [
+                "Schedule antenna alignment inspection",
+                "Verify antenna pointing parameters",
+                "Check for physical obstructions or damage",
+                "Review wind load and structural integrity",
+                "Consider environmental factors (temperature, humidity)"
+            ]
+        
+        return AntennaMisalignmentResponse(
+            is_misaligned=result.get('is_misaligned', False),
+            confidence=result.get('confidence', 0.0),
+            evidence=result.get('evidence', []),
+            ib_degradation=result.get('ib_degradation', 0.0),
+            ob_degradation=result.get('ob_degradation', 0.0),
+            recommendations=recommendations,
+            timestamp=datetime.now()
+        )
+        
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Analysis failed: {str(e)}"
+        )
+
+
+@router.post("/antenna/batch-scan")
+async def scan_antenna_misalignment(
+    network_id: int = Query(..., description="Network ID to scan"),
+    time_window_hours: int = Query(24, ge=1, le=168),
+    min_confidence: float = Query(0.5, ge=0.0, le=1.0)
+):
+    """
+    Scan all links in a network for antenna misalignment issues.
+    
+    Returns only links with confidence above min_confidence threshold.
+    """
+    try:
+        detector = AntennaMisalignmentDetector()
+        engine = NetworkDiagnosisEngine()
+        
+        # Get network diagnosis
+        diagnosis = engine.diagnose_network(network_id, time_window_hours)
+        
+        # Filter for potential misalignment
+        affected = []
+        for detail in diagnosis.get('details', []):
+            if detail.get('anomaly_score', 0) > (1 - min_confidence):
+                affected.append(detail)
+        
+        return {
+            "status": "success",
+            "network_id": network_id,
+            "total_affected": len(affected),
+            "threshold": min_confidence,
+            "links": affected,
+            "timestamp": datetime.now()
+        }
+        
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Scan failed: {str(e)}"
+        )
+
+
+# ============== Satellite Analysis Endpoints ==============
+
+@router.post("/satellite/interference", response_model=SatelliteAnalysisResponse)
+async def detect_satellite_interference(request: SatelliteAnalysisRequest):
+    """
+    Detect potential satellite interference.
+    
+    Identifies interference patterns across all links using a specific satellite.
+    """
+    try:
+        analyzer = SatelliteAnalyzer()
+        result = analyzer.detect_interference(
+            satellite_id=request.satellite_id,
+            time_window_hours=request.time_window_hours
+        )
+        
+        recommendations = []
+        if result.get('has_interference'):
+            recommendations = [
+                "Contact satellite operator for status update",
+                "Check for known interference events",
+                "Verify uplink station equipment",
+                "Consider frequency coordination"
+            ]
+        
+        return SatelliteAnalysisResponse(
+            satellite_id=request.satellite_id,
+            analysis_type="interference",
+            has_issue=result.get('has_interference', False),
+            confidence=result.get('confidence', 0.0),
+            details=result,
+            recommendations=recommendations,
+            timestamp=datetime.now()
+        )
+        
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Analysis failed: {str(e)}"
+        )
+
+
+@router.post("/satellite/underperformance", response_model=SatelliteAnalysisResponse)
+async def detect_satellite_underperformance(request: SatelliteAnalysisRequest):
+    """
+    Detect satellite underperformance.
+    
+    Identifies consistent degradation patterns indicating satellite issues.
+    """
+    try:
+        analyzer = SatelliteAnalyzer()
+        result = analyzer.detect_underperformance(
+            satellite_id=request.satellite_id,
+            time_window_hours=request.time_window_hours
+        )
+        
+        recommendations = []
+        if result.get('is_underperforming'):
+            recommendations = [
+                "Contact satellite operator",
+                "Monitor transponder health",
+                "Consider traffic rerouting",
+                "Evaluate backup satellite options"
+            ]
+        
+        return SatelliteAnalysisResponse(
+            satellite_id=request.satellite_id,
+            analysis_type="underperformance",
+            has_issue=result.get('is_underperforming', False),
+            confidence=result.get('confidence', 0.0),
+            details=result,
+            recommendations=recommendations,
+            timestamp=datetime.now()
+        )
+        
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Analysis failed: {str(e)}"
+        )
+
+
+# ============== Equipment Health Endpoints ==============
+
+@router.post("/equipment/health", response_model=EquipmentHealthResponse)
+async def analyze_equipment_health(request: EquipmentHealthRequest):
+    """
+    Analyze equipment/hardware health.
+    
+    Detects potential hardware degradation by analyzing:
+    - KPI variance patterns
+    - Signal fluctuation patterns
+    - Historical performance trends
+    """
+    try:
+        detector = EquipmentDegradationDetector()
+        
+        issues = detector.analyze_equipment_health(
+            network_id=request.network_id,
+            time_window_hours=request.time_window_hours
+        )
+        
+        return EquipmentHealthResponse(
+            status="success",
+            links_analyzed=len(issues),
+            issues_found=issues,
+            timestamp=datetime.now()
+        )
+        
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Analysis failed: {str(e)}"
+        )
+
+
+# ============== Correlation Analysis Endpoints (From Notebooks) ==============
+
+@router.post("/correlation/network")
+async def correlate_network(request: CorrelationNetworkRequest):
+    """
+    Correlate network-level RF/Traffic degradation with equipment/hardware issues.
+    
+    Analyzes degradation patterns across all sites in a network to identify:
+    - Network-wide degradation events indicating equipment failure
+    - Temporal correlation of failures
+    - Equipment/hardware degradation likelihood
+    
+    Requirement: RF or Traffic degradation on a group of sites belonging to the same network
+    -> Correlate with possible equipment/hardware degradation/loss
+    """
+    try:
+        result = correlate_network_degradation(
+            network_id=request.network_id,
+            time_window_hours=request.time_window_hours
+        )
+        
+        return {
+            "status": "success",
+            "analysis_type": "network_correlation",
+            "network_id": request.network_id,
+            "degradation_summary": result.get('degradation_summary', {}),
+            "equipment_failure_likelihood": result.get('equipment_failure_likelihood', 0),
+            "events_count": len(result.get('events', [])),
+            "temporal_correlation": result.get('degradation_summary', {}).get('temporal_correlation', {}),
+            "timestamp": result.get('timestamp')
+        }
+        
+    except Exception as e:
+        logger.error(f"Error in network correlation: {str(e)}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Correlation analysis failed: {str(e)}"
+        )
+
+
+@router.post("/correlation/hub")
+async def correlate_hub(request: CorrelationHubRequest):
+    """
+    Correlate hub antenna RF/Traffic degradation with alignment/hardware issues.
+    
+    Analyzes degradation patterns for sites connected to the same hub antenna:
+    - Hub antenna instability indicating alignment issues
+    - Equipment degradation likelihood
+    
+    Requirement: RF or Traffic degradation on a group of sites belonging to the same hub antenna
+    -> Correlate with possible antenna alignment issue or equipment/hardware degradation/loss
+    """
+    try:
+        result = correlate_hub_degradation(
+            hub_id=request.hub_id,
+            time_window_hours=request.time_window_hours
+        )
+        
+        return {
+            "status": "success",
+            "analysis_type": "hub_correlation",
+            "hub_id": request.hub_id,
+            "degradation_summary": result.get('degradation_summary', {}),
+            "alignment_issue_likelihood": result.get('alignment_issue_likelihood', 0),
+            "equipment_issue_likelihood": result.get('equipment_issue_likelihood', 0),
+            "events_count": len(result.get('events', [])),
+            "timestamp": result.get('timestamp')
+        }
+        
+    except Exception as e:
+        logger.error(f"Error in hub correlation: {str(e)}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Correlation analysis failed: {str(e)}"
+        )
+
+
+@router.post("/correlation/satellite")
+async def correlate_satellite(request: CorrelationSatelliteRequest):
+    """
+    Correlate satellite-level RF/Traffic degradation with interference/performance.
+    
+    Analyzes degradation patterns for sites using the same satellite:
+    - Satellite interference detection
+    - Satellite underperformance indicators
+    
+    Requirement: RF or Traffic degradation on a group of sites belonging to the same satellite
+    -> Correlate with possible interference or satellite underperformance
+    """
+    try:
+        result = correlate_satellite_degradation(
+            satellite_id=request.satellite_id,
+            time_window_hours=request.time_window_hours
+        )
+        
+        return {
+            "status": "success",
+            "analysis_type": "satellite_correlation",
+            "satellite_id": request.satellite_id,
+            "degradation_summary": result.get('degradation_summary', {}),
+            "interference_likelihood": result.get('interference_likelihood', 0),
+            "underperformance_likelihood": result.get('underperformance_likelihood', 0),
+            "events_count": len(result.get('events', [])),
+            "timestamp": result.get('timestamp')
+        }
+        
+    except Exception as e:
+        logger.error(f"Error in satellite correlation: {str(e)}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Correlation analysis failed: {str(e)}"
+        )
+
+
+@router.post("/correlation/link/misalignment")
+async def correlate_link_misalignment(request: CorrelationLinkMisalignmentRequest):
+    """
+    Detect antenna misalignment from bidirectional RF degradation.
+    
+    Analyzes both inbound (IB) and outbound (OB) RF degradation on a single link:
+    - If both IB AND OB show degradation -> potential antenna misalignment
+    
+    Requirement: On the same link level if we have RF outbound AND inbound degradation 
+    -> potential antenna misalignments
+    """
+    try:
+        result = detect_link_antenna_misalignment(
+            link_id=request.link_id,
+            time_window_hours=request.time_window_hours
+        )
+        
+        bidirectional = result.get('bidirectional_degradation', {})
+        
+        return {
+            "status": "success",
+            "analysis_type": "link_misalignment_correlation",
+            "link_id": request.link_id,
+            "is_misaligned": bidirectional.get('is_misaligned', False),
+            "confidence": bidirectional.get('confidence', 0),
+            "bidirectional_degradation": bidirectional.get('bidirectional_degradation', False),
+            "ib_degradation": bidirectional.get('ib_degradation', 0),
+            "ob_degradation": bidirectional.get('ob_degradation', 0),
+            "ib_instability": bidirectional.get('ib_instability', 0),
+            "ob_instability": bidirectional.get('ob_instability', 0),
+            "evidence": bidirectional.get('evidence', []),
+            "root_cause": result.get('root_cause', {}),
+            "timestamp": result.get('timestamp')
+        }
+        
+    except Exception as e:
+        logger.error(f"Error in link misalignment detection: {str(e)}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Analysis failed: {str(e)}"
+        )
+
+
+# ============== Recommendation Endpoints (From Notebook) ==============
+
+@router.post("/recommendations/link/{link_id}")
+async def get_recommendation_for_link(link_id: int):
+    """
+    Get recommendations for a specific link.
+    
+    Uses the recommendation model to identify if the link needs optimization
+    and provides actionable recommendations.
+    """
+    try:
+        result = get_link_recommendations(link_id)
+        
+        return {
+            "status": "success",
+            "link_id": link_id,
+            "recommendation": result,
+            "timestamp": datetime.now()
+        }
+        
+    except Exception as e:
+        logger.error(f"Error getting recommendation: {str(e)}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Recommendation failed: {str(e)}"
+        )
+
+
+@router.post("/recommendations/network/{network_id}")
+async def get_network_recommendations(
+    network_id: int,
+    min_priority: str = Query("low", description="Minimum priority: low, medium, high, critical")
+):
+    """
+    Get recommendations for all links in a network.
+    
+    Returns prioritized recommendations based on the recommendation model.
+    """
+    try:
+        engine = RecommendationEngine()
+        
+        # Convert priority string to enum
+        priority_map = {
+            'low': RecommendationPriority.LOW,
+            'medium': RecommendationPriority.MEDIUM,
+            'high': RecommendationPriority.HIGH,
+            'critical': RecommendationPriority.CRITICAL
+        }
+        priority = priority_map.get(min_priority.lower(), RecommendationPriority.LOW)
+        
+        recommendations = engine.generate_recommendations(
+            network_id=network_id,
+            min_priority=priority
+        )
+        
+        return {
+            "status": "success",
+            "network_id": network_id,
+            "total_recommendations": len(recommendations),
+            "recommendations": [
+                {
+                    "link_id": r.link_id,
+                    "link_name": r.link_name,
+                    "network_name": r.network_name,
+                    "current_grade": r.current_grade,
+                    "priority": r.priority.value,
+                    "confidence": r.confidence,
+                    "reasons": r.reasons,
+                    "recommended_actions": r.recommended_actions
+                }
+                for r in recommendations
+            ],
+            "timestamp": datetime.now()
+        }
+        
+    except Exception as e:
+        logger.error(f"Error getting network recommendations: {str(e)}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Recommendation failed: {str(e)}"
+        )
+
+
+@router.get("/recommendations/customer/{customer_id}/improvement-plan")
+async def get_customer_improvement_plan(
+    customer_id: int,
+    network_id: Optional[int] = Query(None, description="Optional network ID to filter")
+):
+    """
+    Get comprehensive improvement plan for a customer.
+    
+    Returns prioritized improvement recommendations across all networks.
+    """
+    try:
+        engine = RecommendationEngine()
+        
+        result = engine.get_improvement_plan(
+            customer_id=customer_id,
+            network_id=network_id
+        )
+        
+        return {
+            "status": "success",
+            "customer_id": customer_id,
+            "improvement_plan": result,
+            "timestamp": datetime.now()
+        }
+        
+    except Exception as e:
+        logger.error(f"Error getting improvement plan: {str(e)}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Improvement plan failed: {str(e)}"
+        )
+
+
+# ============== Full Diagnosis Endpoints ==============
+
+@router.post("/diagnose", response_model=DiagnosisResponse)
+async def run_diagnosis(request: DiagnosisRequest):
+    """
+    Run complete network diagnosis.
+    
+    Provides comprehensive analysis including:
+    - Network-level degradation
+    - Equipment health
+    - Antenna alignment
+    - Satellite status
+    """
+    if not request.network_id and not request.link_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Either network_id or link_id is required"
+        )
+    
+    try:
+        result = run_full_diagnostic(
+            network_id=request.network_id,
+            link_id=request.link_id,
+            time_window_hours=request.time_window_hours
+        )
+        
+        return DiagnosisResponse(
+            status="success",
+            diagnosis=result,
+            timestamp=datetime.now()
+        )
+        
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Diagnosis failed: {str(e)}"
+        )
+
+
+@router.get("/summary/{network_id}")
+async def get_network_summary(
+    network_id: int,
+    time_window_hours: int = Query(24, ge=1, le=168)
+):
+    """
+    Get network health summary.
+    
+    Quick overview of network health status.
+    """
+    try:
+        engine = NetworkDiagnosisEngine()
+        summary = engine.diagnose_network(network_id, time_window_hours)
+        
+        return {
+            "status": "success",
+            "network_id": network_id,
+            "summary": {
+                "total_links": summary.get('total_links', 0),
+                "affected_links": summary.get('affected_links', 0),
+                "health_percentage": (
+                    (summary.get('total_links', 0) - summary.get('affected_links', 0)) /
+                    max(1, summary.get('total_links', 1)) * 100
+                ),
+                "degradation_breakdown": summary.get('degradation_summary', {})
+            },
+            "timestamp": datetime.now()
+        }
+        
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to get summary: {str(e)}"
+        )

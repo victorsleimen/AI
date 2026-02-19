@@ -35,8 +35,9 @@ from app.core.database import DatabaseManager
 from app.core.exceptions import DatabaseException, PipelineException
 
 
-# Initialize database managers with connection pooling
-source_db_manager = DatabaseManager(
+# Initialize database managers with connection pooling (using singleton pattern)
+source_db_manager = DatabaseManager.get_instance(
+    "entities_source",
     database_url=settings.source_database_url,
     pool_size=settings.db_pool_size,
     max_overflow=settings.db_max_overflow,
@@ -45,7 +46,8 @@ source_db_manager = DatabaseManager(
     pool_pre_ping=settings.db_pool_pre_ping
 )
 
-target_db_manager = DatabaseManager(
+target_db_manager = DatabaseManager.get_instance(
+    "entities_target",
     database_url=settings.target_database_url,
     pool_size=settings.db_pool_size,
     max_overflow=settings.db_max_overflow,

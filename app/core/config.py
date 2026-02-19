@@ -2,6 +2,7 @@ from pydantic_settings import BaseSettings
 from dotenv import load_dotenv
 from loguru import logger
 from typing import Optional
+#from functools import lru_cache
 
 logger.add("logs/config.log", rotation="10 MB", level="INFO")
 
@@ -93,6 +94,10 @@ class Settings(BaseSettings):
     email_password: Optional[str] = None
     email_from: Optional[str] = None
     
+    # Security configuration
+    cors_origins: list[str] = ["*"]  # Configure appropriately for production
+    trusted_hosts: list[str] = ["*"]  # Configure appropriately for production
+    
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         logger.info("Configuration loaded successfully")
@@ -127,3 +132,9 @@ try:
 except Exception as e:
     logger.error(f"Failed to create settings instance: {str(e)}")
     raise e
+
+"""Get cached settings instance"""
+"""
+@lru_cache()
+def get_settings() -> Settings:
+    return Settings()"""

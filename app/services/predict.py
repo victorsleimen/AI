@@ -1,7 +1,7 @@
 # Import required libraries
 import pandas as pd
 import numpy as np
-from conf.config import settings
+from app.core.config import settings
 from sklearn.model_selection import train_test_split
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import accuracy_score, classification_report
