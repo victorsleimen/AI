@@ -2,7 +2,7 @@
     "model_name": "recommendation_scaler",
     "version": "1.0.0",
     "model_type": "StandardScaler",
-    "training_date": "2026-02-19T15:35:45.594872",
+    "training_date": "2026-03-02T19:55:16.668192",
     "description": "Scaler for recommendation engine features.",
     "hyperparameters": {},
     "metrics": {}

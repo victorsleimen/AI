@@ -76,9 +76,9 @@ class APIResponse:
 @dataclass
 class ErrorResponse:
     """Standard error response."""
-    status: str = "error"
     error_code: str
     message: str
+    status: str = "error"
     details: Optional[Dict[str, Any]] = None
 
 

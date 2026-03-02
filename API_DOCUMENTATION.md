@@ -1,13 +1,13 @@
-# BCAI API Documentation
+# BCom AI API Documentation
 
-This document provides comprehensive API documentation with examples for the BCom AI platform.
+This document provides comprehensive API documentation for the BCom AI platform, covering all AI-driven endpoints for anomaly detection, correlation analysis, operational insights, and recommendations.
 
 ---
 
 ## Base URL
 
 ```
-http://localhost:8011/api/v1
+http://localhost:8011
 ```
 
 ---
@@ -23,13 +23,13 @@ Authorization: Bearer <token>
 
 ## Endpoints Overview
 
-### 1. Anomaly Detection
+### 1. Degradation Detection
 
 #### 1.1 Detect Network Degradation
 
 Detect RF/Traffic degradation at the network level.
 
-**Endpoint:** `POST /anomaly/degradation/network`
+**Endpoint:** `POST /api/v1/anomaly/degradation/network`
 
 **Request:**
 ```json
@@ -71,11 +71,91 @@ Detect RF/Traffic degradation at the network level.
 }
 ```
 
-#### 1.2 Detect Antenna Misalignment
+#### 1.2 Detect Hub Degradation
+
+Identify performance issues related specifically to hub antenna systems and alignment.
+
+**Endpoint:** `POST /api/v1/anomaly/degradation/hub`
+
+**Request:**
+```json
+{
+  "hub_id": 1,
+  "time_window_hours": 24
+}
+```
+
+**Response:**
+```json
+{
+  "status": "success",
+  "analysis_type": "hub_degradation",
+  "results": [...],
+  "summary": {
+    "total_links": 50,
+    "affected": 10
+  },
+  "timestamp": "2026-03-02T10:00:00"
+}
+```
+
+#### 1.3 Detect Satellite Degradation
+
+Analyze performance metrics for links on a specific satellite to identify transponder or coverage issues.
+
+**Endpoint:** `POST /api/v1/anomaly/degradation/satellite`
+
+**Request:**
+```json
+{
+  "satellite_id": 1,
+  "time_window_hours": 24
+}
+```
+
+---
+
+### 2. Equipment Health
+
+#### 2.1 Analyze Equipment Health
+
+Verify hardware-specific metrics to identify failing modems, BUCs, or LNBs.
+
+**Endpoint:** `POST /api/v1/anomaly/equipment/health`
+
+**Request:**
+```json
+{
+  "network_id": 1,
+  "time_window_hours": 24
+}
+```
+
+**Response:**
+```json
+{
+  "status": "success",
+  "links_analyzed": 50,
+  "issues_found": [
+    {
+      "link_id": 123,
+      "issue_type": "equipment_degradation",
+      "details": {...}
+    }
+  ],
+  "timestamp": "2026-03-02T10:00:00"
+}
+```
+
+---
+
+### 3. Antenna Analysis
+
+#### 3.1 Detect Antenna Misalignment
 
 Detect potential antenna pointing issues for a specific link.
 
-**Endpoint:** `POST /anomaly/antenna/misalignment`
+**Endpoint:** `POST /api/v1/anomaly/antenna/misalignment`
 
 **Request:**
 ```json
@@ -97,8 +177,6 @@ Detect potential antenna pointing issues for a specific link.
   ],
   "ib_degradation": 0.185,
   "ob_degradation": 0.152,
-  "ib_instability": 0.05,
-  "ob_instability": 0.08,
   "recommendations": [
     "Schedule antenna alignment inspection",
     "Verify antenna pointing parameters",
@@ -108,15 +186,88 @@ Detect potential antenna pointing issues for a specific link.
 }
 ```
 
+#### 3.2 Batch Scan Antenna Misalignment
+
+Scan all links within a network to identify those with horizontal/vertical pointing anomalies.
+
+**Endpoint:** `POST /api/v1/anomaly/antenna/batch-scan`
+
+**Query Parameters:**
+- `network_id` (required): Network ID to scan
+- `time_window_hours` (optional, default: 24): Analysis time window
+- `min_confidence` (optional, default: 0.5): Minimum confidence threshold
+
+**Response:**
+```json
+{
+  "status": "success",
+  "network_id": 1,
+  "total_affected": 5,
+  "threshold": 0.5,
+  "links": [...],
+  "timestamp": "2026-03-02T10:00:00"
+}
+```
+
 ---
 
-### 2. Correlation Analysis
+### 4. Satellite Analysis
 
-#### 2.1 Correlate Network Degradation
+#### 4.1 Detect Satellite Interference
 
-Identify network-wide issues by correlating degradation across multiple links.
+Identify external noise or overlapping signal interference affecting satellite reception.
 
-**Endpoint:** `POST /anomaly/correlation/network`
+**Endpoint:** `POST /api/v1/anomaly/satellite/interference`
+
+**Request:**
+```json
+{
+  "satellite_id": 1,
+  "analysis_type": "interference",
+  "time_window_hours": 24
+}
+```
+
+**Response:**
+```json
+{
+  "satellite_id": 1,
+  "analysis_type": "interference",
+  "has_issue": true,
+  "confidence": 0.75,
+  "details": {...},
+  "recommendations": [
+    "Contact satellite operator for status update",
+    "Check for known interference events"
+  ],
+  "timestamp": "2026-03-02T10:00:00"
+}
+```
+
+#### 4.2 Detect Satellite Underperformance
+
+Analyze if a satellite is meeting its expected throughput and availability service levels.
+
+**Endpoint:** `POST /api/v1/anomaly/satellite/underperformance`
+
+**Request:**
+```json
+{
+  "satellite_id": 1,
+  "analysis_type": "underperformance",
+  "time_window_hours": 24
+}
+```
+
+---
+
+### 5. Correlation Analysis
+
+#### 5.1 Correlate Network Degradation
+
+Identify network-wide issues by correlating degradation across multiple hubs or satellites.
+
+**Endpoint:** `POST /api/v1/anomaly/correlation/network`
 
 **Request:**
 ```json
@@ -153,15 +304,90 @@ Identify network-wide issues by correlating degradation across multiple links.
 }
 ```
 
+#### 5.2 Correlate Hub Degradation
+
+Analyze sites sharing a hub antenna to distinguish between individual equipment failure and common-mode antenna/alignment issues.
+
+**Endpoint:** `POST /api/v1/anomaly/correlation/hub`
+
+**Request:**
+```json
+{
+  "hub_id": 1,
+  "time_window_hours": 24
+}
+```
+
+**Response:**
+```json
+{
+  "status": "success",
+  "analysis_type": "hub_correlation",
+  "hub_id": 1,
+  "degradation_summary": {...},
+  "alignment_issue_likelihood": 0.75,
+  "equipment_issue_likelihood": 0.25,
+  "events_count": 15,
+  "timestamp": "2026-03-02T10:00:00"
+}
+```
+
+#### 5.3 Correlate Satellite Degradation
+
+Analyze sites sharing a satellite transponder to identify wide-area interference or payload performance issues.
+
+**Endpoint:** `POST /api/v1/anomaly/correlation/satellite`
+
+**Request:**
+```json
+{
+  "satellite_id": 1,
+  "time_window_hours": 24
+}
+```
+
+#### 5.4 Advanced Link Misalignment Check
+
+Performs cross-metric correlation (RF vs Traffic) to confirm antenna pointing errors for a single link.
+
+**Endpoint:** `POST /api/v1/anomaly/correlation/link/misalignment`
+
+**Request:**
+```json
+{
+  "link_id": 123,
+  "time_window_hours": 24
+}
+```
+
+**Response:**
+```json
+{
+  "status": "success",
+  "analysis_type": "link_misalignment_correlation",
+  "link_id": 123,
+  "is_misaligned": true,
+  "confidence": 0.8,
+  "bidirectional_degradation": true,
+  "ib_degradation": 0.185,
+  "ob_degradation": 0.152,
+  "ib_instability": 0.05,
+  "ob_instability": 0.08,
+  "evidence": [...],
+  "root_cause": {...},
+  "timestamp": "2026-03-02T10:00:00"
+}
+```
+
 ---
 
-### 3. Operational Analytics
+### 6. Operational Analytics
 
-#### 3.1 Traffic Trend Analysis
+#### 6.1 Traffic Trend Analysis
 
-Identify significant shifts in traffic volume.
+Identify significant shifts in traffic volume not directly correlated with VSAT KPI changes.
 
-**Endpoint:** `GET /anomaly/analytics/traffic-trends/{network_id}`
+**Endpoint:** `GET /api/v1/anomaly/analytics/traffic-trends/{network_id}`
 
 **Response:**
 ```json
@@ -179,11 +405,11 @@ Identify significant shifts in traffic volume.
 }
 ```
 
-#### 3.2 Capacity Prediction
+#### 6.2 Capacity Prediction
 
-Predict future congestion and capacity requirements.
+Predict future congestion and capacity requirements based on traffic trends and current congestion indices.
 
-**Endpoint:** `GET /anomaly/analytics/capacity-prediction/{network_id}`
+**Endpoint:** `GET /api/v1/anomaly/analytics/capacity-prediction/{network_id}`
 
 **Response:**
 ```json
@@ -194,17 +420,23 @@ Predict future congestion and capacity requirements.
     "current_congestion": 0.65,
     "predicted_congestion": 0.78,
     "needs_capacity_upgrade": true,
-    "recommendation": "Upgrade capacity"
+    "recommendation": "Upgrade capacity",
+    "prediction_summary": {
+      "predicted_congestion": 0.78,
+      "traffic_growth_rate": 0.15,
+      "needs_expansion": true,
+      "recommendation": "Consider upgrading link capacity within 30 days"
+    }
   },
   "timestamp": "2026-03-02T10:00:00"
 }
 ```
 
-#### 3.3 RSL Interference Analysis
+#### 6.3 RSL Interference Analysis
 
 Analyze correlation between RSL increases and RF metric drops.
 
-**Endpoint:** `POST /anomaly/analytics/interference/{link_id}`
+**Endpoint:** `POST /api/v1/anomaly/analytics/interference/{link_id}`
 
 **Parameters:**
 - `link_id` (path): Link ID to analyze
@@ -226,15 +458,40 @@ Analyze correlation between RSL increases and RF metric drops.
 }
 ```
 
+#### 6.4 Hardware Temperature Monitoring
+
+Detect sudden spikes in equipment temperature indicating hardware stress.
+
+**Endpoint:** `GET /api/v1/anomaly/analytics/equipment-temperature/{network_id}`
+
+**Response:**
+```json
+{
+  "status": "success",
+  "results": {
+    "network_id": 1,
+    "temperature_spikes": [
+      {
+        "device_id": "MODEM-123",
+        "current_temp": 85.5,
+        "z_score": 3.2,
+        "threshold": 75.0
+      }
+    ]
+  },
+  "timestamp": "2026-03-02T10:00:00"
+}
+```
+
 ---
 
-### 4. Recommendations
+### 7. Recommendations
 
-#### 4.1 Get Link Recommendation
+#### 7.1 Get Link Recommendation
 
 Get optimization recommendations for a specific link.
 
-**Endpoint:** `POST /anomaly/recommendations/link/{link_id}`
+**Endpoint:** `POST /api/v1/anomaly/recommendations/link/{link_id}`
 
 **Response:**
 ```json
@@ -250,15 +507,17 @@ Get optimization recommendations for a specific link.
     "reasons": ["Below threshold grade: 6.85"],
     "recommended_actions": ["Realign antenna", "Check BUC health"]
   },
-  "timestamp": "2026-03-02T10:00:00"
+  "timestamp": "2026-03:00:00"
 }
 ```
 
-#### 4.2 Get Network Recommendations
+*-02T10Note: `current_grade` is returned as a high-precision float.*
+
+#### 7.2 Get Network Recommendations
 
 Get prioritized recommendations for all links in a network.
 
-**Endpoint:** `POST /anomaly/recommendations/network/{network_id}`
+**Endpoint:** `POST /api/v1/anomaly/recommendations/network/{network_id}`
 
 **Parameters:**
 - `min_priority` (query): Minimum priority (low, medium, high, critical)
@@ -285,13 +544,79 @@ Get prioritized recommendations for all links in a network.
 }
 ```
 
+#### 7.3 Get Customer Improvement Plan
+
+Generates a high-level strategic plan for network improvements across all service areas for a customer.
+
+**Endpoint:** `GET /api/v1/anomaly/recommendations/customer/{customer_id}/improvement-plan`
+
+**Parameters:**
+- `network_id` (query, optional): Optional network ID to filter
+
 ---
 
-### 5. System Monitoring
+### 8. Diagnostics
 
-#### 5.1 Health Check
+#### 8.1 Full Network/Link Diagnosis
 
-Check overall system health.
+Execute a comprehensive diagnostic suite combining all anomaly detection and correlation modules.
+
+**Endpoint:** `POST /api/v1/anomaly/diagnose`
+
+**Request:**
+```json
+{
+  "network_id": 1,
+  "link_id": null,
+  "time_window_hours": 24
+}
+```
+
+**Response:**
+```json
+{
+  "status": "success",
+  "diagnosis": {
+    "network_level": {...},
+    "equipment_health": {...},
+    "antenna_alignment": {...},
+    "satellite_status": {...}
+  },
+  "timestamp": "2026-03-02T10:00:00"
+}
+```
+
+#### 8.2 Network Health Summary
+
+Retrieve a succinct overview of network health, including the percentage of affected links.
+
+**Endpoint:** `GET /api/v1/anomaly/summary/{network_id}`
+
+**Parameters:**
+- `time_window_hours` (query, optional, default: 24)
+
+**Response:**
+```json
+{
+  "status": "success",
+  "network_id": 1,
+  "summary": {
+    "total_links": 50,
+    "affected_links": 10,
+    "health_percentage": 80.0,
+    "degradation_breakdown": {...}
+  },
+  "timestamp": "2026-03-02T10:00:00"
+}
+```
+
+---
+
+### 9. System Monitoring
+
+#### 9.1 Health Check
+
+Check overall system health. Checks database connectivity, ML model availability, and SSL status.
 
 **Endpoint:** `GET /health`
 
@@ -320,7 +645,23 @@ Check overall system health.
 }
 ```
 
-#### 5.2 System Status
+#### 9.2 Database Health Check
+
+Verify the connectivity and responsiveness of the target database.
+
+**Endpoint:** `GET /health/db`
+
+**Response:**
+```json
+{
+  "name": "database",
+  "status": "healthy",
+  "duration": 0.025,
+  "timestamp": 1709376000.0
+}
+```
+
+#### 9.3 System Status
 
 Get comprehensive system status.
 
@@ -339,7 +680,236 @@ Get comprehensive system status.
     "http_request_duration": [...]
   },
   "recent_alerts": [],
-  "version": "2.0.0"
+  "version": "1.0.0"
+}
+```
+
+#### 9.4 System Metrics
+
+Retrieve real-time performance metrics and event counters.
+
+**Endpoint:** `GET /metrics`
+
+**Response:**
+```json
+{
+  "metrics": {
+    "http_requests_total": 1500,
+    "http_request_duration": {...}
+  },
+  "timestamp": "2026-03-02T10:00:00"
+}
+```
+
+#### 9.5 System Alerts
+
+Fetch a list of active or resolved system alerts with optional severity filtering.
+
+**Endpoint:** `GET /alerts`
+
+**Parameters:**
+- `severity` (query, optional): Filter by severity (info, warning, error, critical)
+- `limit` (query, optional, default: 100): Maximum number of alerts to return
+
+**Response:**
+```json
+{
+  "alerts": [
+    {
+      "severity": "warning",
+      "title": "High Latency Detected",
+      "message": "Network-1 showing elevated latency",
+      "timestamp": "2026-03-02T09:00:00",
+      "labels": {"network_id": "1"},
+      "resolved": false
+    }
+  ],
+  "count": 1,
+  "timestamp": "2026-03-02T10:00:00"
+}
+```
+
+#### 9.6 Track Background Tasks
+
+Monitor progress of long-running analytics or ETL pipelines.
+
+**Endpoint:** `GET /api/v1/tasks/{task_id}`
+
+**Response:**
+```json
+{
+  "task_id": "uuid-string",
+  "name": "Task Name",
+  "status": "running",
+  "progress": 50,
+  "created_at": "2026-03-02T10:00:00",
+  "updated_at": "2026-03-02T10:05:00"
+}
+```
+
+---
+
+### 10. Entity Lookup Endpoints
+
+#### 10.1 Get All Customers
+
+Retrieve all customers from the database.
+
+**Endpoint:** `GET /api/v1/anomaly/entities/customers`
+
+**Response:**
+```json
+{
+  "status": "success",
+  "customers": [
+    {
+      "customer_id": 1,
+      "customer_name": "Customer A"
+    }
+  ]
+}
+```
+
+#### 10.2 Get Networks by Customer
+
+Retrieve networks for a specific customer.
+
+**Endpoint:** `GET /api/v1/anomaly/entities/networks`
+
+**Parameters:**
+- `customer_id` (query, required): Customer ID
+
+**Response:**
+```json
+{
+  "status": "success",
+  "networks": [
+    {
+      "network_id": 1,
+      "network_name": "Network-1"
+    }
+  ]
+}
+```
+
+#### 10.3 Get Sites by Network
+
+Retrieve sites for a specific customer and network.
+
+**Endpoint:** `GET /api/v1/anomaly/entities/sites`
+
+**Parameters:**
+- `customer_id` (query, required): Customer ID
+- `network_id` (query, required): Network ID
+
+**Response:**
+```json
+{
+  "status": "success",
+  "sites": [
+    {
+      "site_id": 1,
+      "site_name": "Site-ABC",
+      "customer_id": 1,
+      "customer_name": "Customer A"
+    }
+  ]
+}
+```
+
+#### 10.4 Get Links by Customer
+
+Retrieve links for a specific customer.
+
+**Endpoint:** `GET /api/v1/anomaly/entities/links`
+
+**Parameters:**
+- `customer_id` (query, required): Customer ID
+
+**Response:**
+```json
+{
+  "status": "success",
+  "links": [
+    {
+      "link_id": 123,
+      "link_name": "Link-123"
+    }
+  ]
+}
+```
+
+---
+
+### 11. Pipeline Endpoints
+
+#### 11.1 Run Entities Pipeline
+
+Trigger the entities data ingestion and synchronization pipeline as a background task.
+
+**Endpoint:** `POST /pipeline/entities/run`
+
+**Request:**
+```json
+{
+  "batch_size": 1000,
+  "skip_table_creation": false
+}
+```
+
+**Response:**
+```json
+{
+  "status": "accepted",
+  "message": "Entities pipeline started in background",
+  "task_id": "uuid-string"
+}
+```
+
+#### 11.2 Run KPIs Pipeline
+
+Trigger the KPI collection and processing pipeline as a background task.
+
+**Endpoint:** `POST /pipeline/kpis/run`
+
+**Request:**
+```json
+{
+  "batch_size": 500,
+  "max_concurrent_requests": 10,
+  "skip_table_creation": false
+}
+```
+
+**Response:**
+```json
+{
+  "status": "accepted",
+  "message": "KPIs pipeline started in background",
+  "task_id": "uuid-string"
+}
+```
+
+#### 11.3 Run Site Grades Pipeline
+
+Trigger the analytical pipeline that calculates site-level performance grades based on historical KPIs.
+
+**Endpoint:** `POST /pipeline/site_grades/run`
+
+**Request:**
+```json
+{
+  "batch_size": 1000,
+  "skip_table_creation": false
+}
+```
+
+**Response:**
+```json
+{
+  "status": "accepted",
+  "message": "Site grades pipeline started in background",
+  "task_id": "uuid-string"
 }
 ```
 
@@ -378,7 +948,7 @@ All errors follow this format:
 For endpoints returning lists, use query parameters:
 
 ```
-GET /anomaly/recommendations/network/1?page=1&page_size=20
+GET /api/v1/anomaly/recommendations/network/1?page=1&page_size=20
 ```
 
 **Response includes:**

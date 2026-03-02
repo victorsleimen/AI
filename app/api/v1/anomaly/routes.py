@@ -1043,3 +1043,138 @@ async def monitor_equipment_temperature(network_id: int):
     except Exception as e:
         logger.error(f"Error in temperature monitoring: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
+
+
+# ============== Entity Lookup Endpoints ==============
+
+from sqlalchemy.orm import Session
+from app.core.database import DatabaseManager
+from app.core.config import settings
+from app.models.models import Entities
+
+
+def get_entities_db_manager():
+    """Get database manager for entities lookup."""
+    return DatabaseManager.get_instance(
+        "entities_lookup",
+        database_url=settings.target_database_url,
+        pool_size=5,
+        max_overflow=10
+    )
+
+
+@router.get(
+    "/entities/customers",
+    summary="Get All Customers",
+    description="Get list of all customers with ID and Name"
+)
+async def get_customers():
+    """Get all customers from the entities table."""
+    try:
+        db_manager = get_entities_db_manager()
+        with db_manager.get_session() as session:
+            results = session.query(
+                Entities.customerId,
+                Entities.customerName
+            ).distinct().order_by(Entities.customerName).all()
+        
+        customers = [
+            {"customer_id": r[0], "customer_name": r[1]}
+            for r in results if r[0] is not None
+        ]
+        return {"status": "success", "customers": customers}
+    except Exception as e:
+        logger.error(f"Error fetching customers: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get(
+    "/entities/networks",
+    summary="Get Networks by Customer",
+    description="Get all networks for a specific customer"
+)
+async def get_networks(customer_id: int = Query(..., description="Customer ID")):
+    """Get all networks for a specific customer."""
+    try:
+        db_manager = get_entities_db_manager()
+        with db_manager.get_session() as session:
+            results = session.query(
+                Entities.networkId,
+                Entities.networkName
+            ).filter(
+                Entities.customerId == customer_id
+            ).distinct().order_by(Entities.networkName).all()
+        
+        networks = [
+            {"network_id": r[0], "network_name": r[1]}
+            for r in results if r[0] is not None
+        ]
+        return {"status": "success", "networks": networks}
+    except Exception as e:
+        logger.error(f"Error fetching networks: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get(
+    "/entities/sites",
+    summary="Get Sites by Network",
+    description="Get all sites for a specific network"
+)
+async def get_sites(
+    customer_id: int = Query(..., description="Customer ID"),
+    network_id: int = Query(..., description="Network ID")
+):
+    """Get all sites for a specific network."""
+    try:
+        db_manager = get_entities_db_manager()
+        with db_manager.get_session() as session:
+            results = session.query(
+                Entities.siteId,
+                Entities.siteName,
+                Entities.customerId,
+                Entities.customerName
+            ).filter(
+                Entities.customerId == customer_id,
+                Entities.networkId == network_id
+            ).distinct().order_by(Entities.siteName).all()
+        
+        sites = [
+            {
+                "site_id": r[0], 
+                "site_name": r[1],
+                "customer_id": r[2],
+                "customer_name": r[3]
+            }
+            for r in results if r[0] is not None
+        ]
+        return {"status": "success", "sites": sites}
+    except Exception as e:
+        logger.error(f"Error fetching sites: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get(
+    "/entities/links",
+    summary="Get Links by Customer",
+    description="Get all links for a specific customer"
+)
+async def get_links(customer_id: int = Query(..., description="Customer ID")):
+    """Get all links for a specific customer."""
+    try:
+        db_manager = get_entities_db_manager()
+        with db_manager.get_session() as session:
+            results = session.query(
+                Entities.linkId,
+                Entities.linkName
+            ).filter(
+                Entities.customerId == customer_id
+            ).distinct().order_by(Entities.linkName).all()
+        
+        links = [
+            {"link_id": r[0], "link_name": r[1]}
+            for r in results if r[0] is not None
+        ]
+        return {"status": "success", "links": links}
+    except Exception as e:
+        logger.error(f"Error fetching links: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))
