@@ -11,7 +11,7 @@ Provides endpoints for:
 """
 
 from fastapi import APIRouter, HTTPException, Query, status
-from typing import Optional, List
+from typing import Optional, List, Dict, Any, Union
 from datetime import datetime, timedelta
 from pydantic import BaseModel, Field
 
@@ -41,6 +41,7 @@ from app.services.recommendation_service import (
     RecommendationPriority
 )
 
+from app.services.operational_analytics import OperationalAnalyticsService
 from loguru import logger
 
 
@@ -172,6 +173,13 @@ class LinkRecommendation(BaseModel):
     priority: str
     reasons: List[str]
     recommended_actions: List[str]
+
+
+class OperationalAnalyticsResponse(BaseModel):
+    """Response for operational analytics."""
+    status: str
+    results: Any
+    timestamp: datetime
 
 
 class RecommendationResponse(BaseModel):
@@ -950,3 +958,88 @@ async def get_network_summary(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to get summary: {str(e)}"
         )
+
+
+# ============== Operational Analytics Endpoints ==============
+
+@router.post(
+    "/analytics/interference/{link_id}",
+    response_model=OperationalAnalyticsResponse,
+    summary="Detailed Interference Analysis",
+    description="Analyze correlation between RSL increases and RF metric (EsNo, SNR, etc.) drops to identify external interference."
+)
+async def analyze_rsl_interference(link_id: int, time_window_hours: int = 24):
+    """
+    Detailed interference analysis for a link.
+    """
+    try:
+        correlator = RFDegradationCorrelator()
+        result = correlator.detect_rsl_interference(link_id, time_window_hours)
+        return OperationalAnalyticsResponse(
+            status="success",
+            results=result,
+            timestamp=datetime.now()
+        )
+    except Exception as e:
+        logger.error(f"Error in RSL interference analysis: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get(
+    "/analytics/traffic-trends/{network_id}",
+    response_model=OperationalAnalyticsResponse,
+    summary="Analyze Traffic Trends",
+    description="Identify significant shifts in traffic volume not directly correlated with VSAT KPI changes."
+)
+async def analyze_traffic_trends(network_id: int):
+    try:
+        service = OperationalAnalyticsService()
+        result = service.analyze_traffic_trends(network_id)
+        return OperationalAnalyticsResponse(
+            status="success",
+            results=result,
+            timestamp=datetime.now()
+        )
+    except Exception as e:
+        logger.error(f"Error in traffic trend analysis: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get(
+    "/analytics/capacity-prediction/{network_id}",
+    response_model=OperationalAnalyticsResponse,
+    summary="Predict Capacity Needs",
+    description="Predict future congestion and capacity requirements based on traffic trends and current congestion indices."
+)
+async def predict_capacity_needs(network_id: int):
+    try:
+        service = OperationalAnalyticsService()
+        result = service.predict_capacity_needs(network_id)
+        return OperationalAnalyticsResponse(
+            status="success",
+            results=result,
+            timestamp=datetime.now()
+        )
+    except Exception as e:
+        logger.error(f"Error in capacity prediction: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get(
+    "/analytics/equipment-temperature/{network_id}",
+    response_model=OperationalAnalyticsResponse,
+    summary="Hardware Temperature Monitoring",
+    description="Detect sudden spikes in equipment temperature that may indicate hardware stress or impending failure."
+)
+async def monitor_equipment_temperature(network_id: int):
+    try:
+        service = OperationalAnalyticsService()
+        result = service.detect_temperature_spikes(network_id)
+        return OperationalAnalyticsResponse(
+            status="success",
+            results=result,
+            timestamp=datetime.now()
+        )
+    except Exception as e:
+        logger.error(f"Error in temperature monitoring: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))

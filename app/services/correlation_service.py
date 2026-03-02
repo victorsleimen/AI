@@ -23,6 +23,7 @@ from loguru import logger
 
 from app.core.database import DatabaseManager
 from app.core.config import settings
+from app.services.base import MLConfig  # Use centralized config for magic numbers
 
 
 class DegradationLevel(str, Enum):
@@ -97,6 +98,97 @@ class RFDegradationCorrelator:
             pool_recycle=settings.db_pool_recycle,
             pool_pre_ping=settings.db_pool_pre_ping
         )
+
+    def get_kpi_history(
+        self,
+        link_id: int,
+        kpi_category: Optional[str] = None,
+        kpi_subtype3: Optional[str] = None,
+        time_window_hours: int = 24
+    ) -> pd.DataFrame:
+        """Fetch raw KPI history for a specific link and metric."""
+        end_date = datetime.now()
+        start_date = end_date - timedelta(hours=time_window_hours)
+        
+        params: Dict[str, Any] = {'link_id': link_id, 'start_date': start_date, 'end_date': end_date}
+        
+        query = """
+            SELECT k.timestamp, k.avg as value, e."kpiCategory", e."kpiSubtype1", e."kpiSubtype2", e."kpiSubtype3"
+            FROM kpis k
+            JOIN entities e ON k."kpiId" = e."kpiId" AND k."deviceId" = e."deviceId"
+            WHERE e."linkId" = :link_id
+        """
+        if kpi_category:
+            query += ' AND e."kpiCategory" = :kpi_category'
+            params['kpi_category'] = kpi_category
+        if kpi_subtype3:
+            query += ' AND e."kpiSubtype3" = :kpi_subtype3'
+            params['kpi_subtype3'] = kpi_subtype3
+            
+        query += " AND k.timestamp BETWEEN :start_date AND :end_date ORDER BY k.timestamp ASC"
+        
+        try:
+            with self.db_manager.get_session() as session:
+                result = session.execute(text(query), params)
+                return pd.DataFrame(result.fetchall(), columns=result.keys())
+        except Exception as e:
+            logger.error(f"Error fetching KPI history: {str(e)}")
+            return pd.DataFrame()
+
+    def detect_rsl_interference(
+        self,
+        link_id: int,
+        time_window_hours: int = 24
+    ) -> Dict[str, Any]:
+        """
+        Requirement: RF outbound EsNo/EbNo/SNR/CNR drop with an increase in RSL 
+        -> potential interference case.
+        """
+        # Fetch RSL trend
+        rsl_df = self.get_kpi_history(link_id, kpi_subtype3='RSL', time_window_hours=time_window_hours)
+        
+        # Fetch RF metrics (SNR, EsNo, etc.)
+        rf_metrics = ['SNR', 'EsNo', 'EbNo', 'CNR']
+        rf_data = {}
+        for metric in rf_metrics:
+            df = self.get_kpi_history(link_id, kpi_subtype3=metric, time_window_hours=time_window_hours)
+            if not df.empty:
+                rf_data[metric] = df
+
+        if rsl_df.empty or not rf_data:
+            return {'has_interference': False, 'confidence': 0.0, 'evidence': ["Insufficient data for RSL or RF metrics"]}
+
+        # Analyze trends
+        # Simple trend analysis: compare average of first half vs second half of window
+        def get_trend(df):
+            if len(df) < 4: return 0
+            mid = len(df) // 2
+            first_half = df.iloc[:mid]['value'].mean()
+            second_half = df.iloc[mid:]['value'].mean()
+            return second_half - first_half
+
+        rsl_trend = get_trend(rsl_df)
+        
+        interference_indicators = []
+        for metric, df in rf_data.items():
+            metric_trend = get_trend(df)
+            # Rule: RSL increase (>0) and Metric drop (<0)
+            if rsl_trend > 0 and metric_trend < 0:
+                interference_indicators.append(f"{metric} dropped ({metric_trend:.2f}) while RSL increased ({rsl_trend:.2f})")
+
+        has_interference = len(interference_indicators) > 0
+        # Use centralized MLConfig for magic numbers
+        confidence = (
+            MLConfig.INTERFERENCE_CONFIDENCE_BASE + 
+            (MLConfig.INTERFERENCE_CONFIDENCE_PER_INDICATOR * len(interference_indicators))
+        ) if has_interference else 0.0
+        
+        return {
+            'has_interference': has_interference,
+            'confidence': min(MLConfig.INTERFERENCE_CONFIDENCE_MAX, confidence),
+            'evidence': interference_indicators if has_interference else ["No correlated RSL/RF inverse trends matching interference pattern"],
+            'rsl_trend': float(rsl_trend)
+        }
     
     def _get_degradation_level(self, grade: float) -> DegradationLevel:
         """Determine degradation level from grade."""
@@ -131,7 +223,7 @@ class RFDegradationCorrelator:
                 sg.performance,
                 sg.congestion,
                 sg.latency,
-                sg.grade::float as grade,
+                CAST(sg.grade AS FLOAT) as grade,
                 e."networkId" as network_id,
                 e."networkName" as network_name,
                 e."siteId" as site_id,
@@ -262,7 +354,7 @@ class RFDegradationCorrelator:
         hourly_summary = df.groupby('hour').agg({
             'grade': ['count', 'mean', 'min'],
             'link_id': 'nunique',
-            'degradation_level': lambda x: (x == DegradationLevel.CRITICAL).sum()
+            'degradation_level': lambda x: sum(1 for v in x if v == DegradationLevel.CRITICAL)
         }).reset_index()
         
         # Flatten column names
@@ -588,11 +680,19 @@ class RFDegradationCorrelator:
                 ]
             
             # Satellite interference: moderate degradation, high congestion
+            # NEW: Plus specific RSL vs RF metric correlation check
             elif avg_congestion > 0.7:
+                interference_check = self.detect_rsl_interference(link_id, time_window_hours)
+                
                 root_cause = RootCauseType.SATELLITE_INTERFERENCE
                 confidence = 0.75
                 evidence.append(f"High congestion: {avg_congestion:.2%}")
                 evidence.append(f"Moderate degradation: IB {avg_ib_deg:.2%}, OB {avg_ob_deg:.2%}")
+                
+                if interference_check['has_interference']:
+                    confidence = max(confidence, interference_check['confidence'])
+                    evidence.extend(interference_check['evidence'])
+                
                 recommendations = [
                     "Contact satellite operator for status",
                     "Check for known interference events",

@@ -1,0 +1,11 @@
+{
+    "model_name": "gb_recommendation",
+    "version": "1.0.0",
+    "model_type": "GradientBoostingClassifier",
+    "training_date": "2026-02-19T15:35:45.597882",
+    "description": "Model to predict which links need optimization recommendations.",
+    "hyperparameters": {},
+    "metrics": {
+        "accuracy_proxy": 1.0
+    }
+}

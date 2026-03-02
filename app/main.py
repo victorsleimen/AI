@@ -56,6 +56,19 @@ db_manager = DatabaseManager(
 # Register health check for database
 health_checker.register_check("database", db_manager.test_connection)
 
+# Register ML models health check
+def check_ml_models_health() -> bool:
+    """Check if ML models are available."""
+    try:
+        from app.services.model_management import ModelManager
+        manager = ModelManager()
+        models = manager.list_models()
+        return len(models) > 0
+    except Exception:
+        return False
+
+health_checker.register_check("ml_models", check_ml_models_health)
+
 # Setup alert webhook if configured
 if settings.alert_webhook_url:
     alert_manager.set_webhook_url(settings.alert_webhook_url)
@@ -387,7 +400,9 @@ async def database_health(request: Request):
 @limiter.limit("100/minute")
 async def metrics(request: Request):
     """Metrics endpoint for monitoring."""
-    return metrics_collector.get_all_metrics()
+    return MetricsResponse(
+        metrics=metrics_collector.get_all_metrics()
+    )
 
 
 @app.get(
@@ -400,10 +415,11 @@ async def metrics(request: Request):
 @limiter.limit("100/minute")
 async def alerts(request: Request, severity: str = None, limit: int = 100):
     """Get alerts with optional filtering."""
+    from datetime import datetime
     alerts_list = alert_manager.get_alerts(severity=severity, limit=limit)
     
-    return {
-        "alerts": [
+    return AlertResponse(
+        alerts=[
             {
                 "severity": a.severity,
                 "title": a.title,
@@ -414,8 +430,9 @@ async def alerts(request: Request, severity: str = None, limit: int = 100):
             }
             for a in alerts_list
         ],
-        "count": len(alerts_list)
-    }
+        count=len(alerts_list),
+        timestamp=datetime.now()
+    )
 
 
 @app.get(

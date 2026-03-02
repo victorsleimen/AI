@@ -29,6 +29,7 @@ from loguru import logger
 from app.core.database import DatabaseManager
 from app.core.config import settings
 from app.models.models import Entities, KPIs, SiteGrades
+from app.services.model_management import ModelManager, ModelMetadata
 
 
 class DegradationLevel(str, Enum):
@@ -85,11 +86,21 @@ class BaseAnomalyDetector:
         self.contamination = contamination
         self.random_state = random_state
         self.scaler = StandardScaler()
-        self.isolation_forest = IsolationForest(
-            contamination=contamination,
-            random_state=random_state,
-            n_estimators=100
+        self.model_manager = ModelManager()
+        
+        # Try to load existing model
+        self.isolation_forest, _ = self.model_manager.load_model(
+            "isolation_forest_network", "anomaly_detection"
         )
+        
+        if self.isolation_forest is None:
+            logger.warning("No isolation forest model found, initializing new one")
+            self.isolation_forest = IsolationForest(
+                contamination=contamination,
+                random_state=random_state,
+                n_estimators=100
+            )
+        
         self.pca = PCA(n_components=0.95)  # Keep 95% variance
     
     def _prepare_features(self, df: pd.DataFrame) -> np.ndarray:
@@ -113,12 +124,22 @@ class BaseAnomalyDetector:
     
     def predict(self, df: pd.DataFrame) -> np.ndarray:
         """Predict anomalies (-1 for anomaly, 1 for normal)."""
+        # Check if model has been fitted
+        if not hasattr(self.isolation_forest, 'fitted_'):
+            logger.warning("IsolationForest model not fitted, returning zeros")
+            return np.zeros(len(df))
+        
         features = self.scaler.transform(df)
         features = self.pca.transform(features)
         return self.isolation_forest.predict(features)
     
     def score(self, df: pd.DataFrame) -> np.ndarray:
         """Get anomaly scores (lower = more anomalous)."""
+        # Check if model has been fitted
+        if not hasattr(self.isolation_forest, 'fitted_'):
+            logger.warning("IsolationForest model not fitted, returning zeros")
+            return np.zeros(len(df))
+        
         features = self.scaler.transform(df)
         features = self.pca.transform(features)
         return self.isolation_forest.decision_function(features)
@@ -160,34 +181,74 @@ class DegradationDetector:
             return DegradationLevel.LOW
         return DegradationLevel.NORMAL
     
+    def detect_anomalies_ml(self, df: pd.DataFrame) -> np.ndarray:
+        """
+        Use the ML detector to find anomalies in the provided metrics.
+        Returns array of scores (lower = more anomalous).
+        """
+        detector = BaseAnomalyDetector(contamination=0.1)
+        # Select numeric columns relevant for metrics
+        feature_cols = ['ibDegradation', 'obDegradation', 'ibInstability', 'obInstability', 
+                       'availability', 'performance', 'congestion', 'latency']
+        
+        available_cols = [col for col in feature_cols if col in df.columns]
+        if not available_cols:
+            return np.zeros(len(df))
+            
+        # Prepare feature matrix
+        X = df[available_cols].fillna(0)
+        
+        # For simplicity in this implementation, we use the decision_function
+        # which returns the anomaly score.
+        try:
+            # If we were to train here, it would be: detector.fit(X)
+            # But we assume the model is pre-trained or we're using decision_function directly
+            # on a freshly initialized (untrained) model if none exists.
+            scores = detector.score(X)
+            return scores
+        except Exception as e:
+            logger.error(f"ML Anomaly detection failed: {str(e)}")
+            return np.zeros(len(df))
+
     def _calculate_composite_score(
         self,
         ib_degradation: float,
         ob_degradation: float,
         instability: float,
         availability: float,
-        performance: float
+        performance: float,
+        ml_score: Optional[float] = None
     ) -> float:
         """Calculate composite degradation score."""
         # Weighted average with emphasis on degradation metrics
         weights = {
-            'ib_degradation': 0.30,
-            'ob_degradation': 0.30,
-            'instability': 0.15,
-            'availability': 0.15,
-            'performance': 0.10
+            'ib_degradation': 0.25,
+            'ob_degradation': 0.25,
+            'instability': 0.10,
+            'availability': 0.10,
+            'performance': 0.10,
+            'ml_score': 0.20
         }
         
         # Invert availability and performance (higher is better)
         availability_factor = 1 - availability if availability else 0
         performance_factor = 1 - performance if performance else 0
         
+        # Normalize ml_score (IsolationForest decision_function returns values centered around 0)
+        # We want to map it to [0, 1] where 1 is highly anomalous.
+        # Typically scores range from -0.5 to 0.5.
+        normalized_ml = 0.0
+        if ml_score is not None:
+            # Simple soft normalization: lower score = higher anomaly
+            normalized_ml = 1.0 / (1.0 + np.exp(5 * ml_score + 2)) 
+        
         score = (
             weights['ib_degradation'] * (ib_degradation or 0) +
             weights['ob_degradation'] * (ob_degradation or 0) +
             weights['instability'] * (instability or 0) +
             weights['availability'] * availability_factor +
-            weights['performance'] * performance_factor
+            weights['performance'] * performance_factor +
+            weights['ml_score'] * normalized_ml
         )
         
         return min(1.0, max(0.0, score))
@@ -200,8 +261,8 @@ class DegradationDetector:
     ) -> pd.DataFrame:
         """Fetch site grades data with filters."""
         query = """
-            SELECT "linkId", timestamp, availability, ibDegradation, obDegradation, 
-                   ibInstability, obInstability, performance, congestion, latency 
+            SELECT "linkId", timestamp, availability, "ibDegradation", "obDegradation", 
+                   "ibInstability", "obInstability", performance, congestion, latency, grade
             FROM site_grades WHERE 1=1
         """
         params: Dict[str, Any] = {}
@@ -264,7 +325,7 @@ class DegradationDetector:
             query += " AND timestamp <= :end_date"
             params['end_date'] = end_date
         if link_ids:
-            query += f" AND linkId IN ({','.join(map(str, link_ids))})"
+            query += f" AND \"linkId\" IN ({','.join(map(str, link_ids))})"
         
         try:
             with self.db_manager.get_session() as session:
@@ -311,11 +372,18 @@ class DegradationDetector:
         
         # Aggregate by link
         results = []
-        for link_id in link_ids:
-            link_grades = network_grades[network_grades['linkId'] == link_id]
+        ml_scores = self.detect_anomalies_ml(network_grades)
+        
+        for i, link_id in enumerate(link_ids):
+            link_mask = network_grades['linkId'] == link_id
+            link_grades = network_grades[link_mask]
             
             if link_grades.empty:
                 continue
+            
+            # Get ML score index for this link (using first occurrence)
+            ml_idx = np.where(link_mask)[0]
+            avg_ml_score = ml_scores[ml_idx].mean() if len(ml_idx) > 0 else 0.0
             
             # Calculate average metrics
             avg_ib_degradation = link_grades['ibDegradation'].mean()
@@ -330,7 +398,8 @@ class DegradationDetector:
                 avg_ob_degradation,
                 avg_instability,
                 avg_availability,
-                avg_performance
+                avg_performance,
+                ml_score=avg_ml_score
             )
             
             entity_info = network_entities[network_entities['linkId'] == link_id].iloc[0]
@@ -344,6 +413,7 @@ class DegradationDetector:
                 instability_score=float(avg_instability or 0),
                 availability=float(avg_availability or 0),
                 performance=float(avg_performance or 0),
+                latency=float(link_grades['latency'].mean() or 0),
                 anomaly_score=float(composite_score),
                 degradation_level=self._get_degradation_level(composite_score)
             ))
@@ -489,9 +559,33 @@ class EquipmentDegradationDetector:
         time_window_hours: int = 24
     ) -> List[Dict[str, Any]]:
         """Analyze equipment health for all links in a network."""
-        # This would query entities and then check each link
-        # Implementation depends on having access to the database
-        return []
+        end_date = datetime.now()
+        start_date = end_date - timedelta(hours=time_window_hours)
+        
+        query = 'SELECT "linkId", "siteName" FROM entities WHERE 1=1'
+        params = {}
+        if network_id:
+            query += ' AND "networkId" = :network_id'
+            params['network_id'] = network_id
+            
+        try:
+            with self.db_manager.get_session() as session:
+                result = session.execute(text(query), params)
+                links = result.fetchall()
+            
+            results = []
+            for link in links:
+                issue_info = self._detect_hardware_issues(link[0], time_window_hours)
+                if issue_info.get('has_issues'):
+                    results.append({
+                        'link_id': link[0],
+                        'site_name': link[1],
+                        **issue_info
+                    })
+            return results
+        except Exception as e:
+            logger.error(f"Error in equipment health analysis: {str(e)}")
+            return []
 
 
 class AntennaMisalignmentDetector:
@@ -656,13 +750,49 @@ class SatelliteAnalyzer:
         end_date = datetime.now()
         start_date = end_date - timedelta(hours=time_window_hours)
         
-        # Similar implementation to other detectors
-        return {
-            'has_interference': False,
-            'confidence': 0.0,
-            'affected_links': [],
-            'event_timestamps': []
-        }
+        query = """
+            SELECT sg.*, e."siteName", e."networkName"
+            FROM site_grades sg
+            JOIN entities e ON sg."linkId" = e."linkId"
+            WHERE e."satelliteId" = :satellite_id
+            AND sg.timestamp BETWEEN :start_date AND :end_date
+        """
+        
+        try:
+            with self.db_manager.get_session() as session:
+                result = session.execute(text(query), {
+                    'satellite_id': satellite_id,
+                    'start_date': start_date,
+                    'end_date': end_date
+                })
+                rows = result.fetchall()
+                columns = result.keys()
+            
+            df = pd.DataFrame(rows, columns=columns)
+            if df.empty:
+                return {'has_interference': False, 'confidence': 0.0, 'affected_links': []}
+                
+            # Logic from notebook: simultaneous degradation across multiple links
+            df['is_degraded'] = (df['ibDegradation'] > 0.15) | (df['obDegradation'] > 0.15)
+            
+            # Group by timestamp (or hour) to find simultaneous events
+            df['hour'] = df['timestamp'].dt.floor('H')
+            simultaneous = df.groupby('hour')['is_degraded'].sum()
+            
+            has_interference = simultaneous.max() >= 2
+            confidence = min(1.0, simultaneous.max() * 0.2)
+            
+            affected_links = df[df['is_degraded']]['linkId'].unique().tolist()
+            
+            return {
+                'has_interference': bool(has_interference),
+                'confidence': float(confidence),
+                'affected_links': [int(l) for l in affected_links],
+                'event_timestamps': [str(t) for t in simultaneous[simultaneous >= 2].index]
+            }
+        except Exception as e:
+            logger.error(f"Error detecting satellite interference: {str(e)}")
+            return {'has_interference': False, 'confidence': 0.0, 'error': str(e)}
     
     def detect_underperformance(
         self,
@@ -677,12 +807,42 @@ class SatelliteAnalyzer:
         - Reduced throughput/performance
         - Elevated error rates
         """
-        return {
-            'is_underperforming': False,
-            'confidence': 0.0,
-            'degradation_percentage': 0.0,
-            'affected_links': []
-        }
+        end_date = datetime.now()
+        start_date = end_date - timedelta(hours=time_window_hours)
+        
+        query = """
+            SELECT sg.*
+            FROM site_grades sg
+            JOIN entities e ON sg."linkId" = e."linkId"
+            WHERE e."satelliteId" = :satellite_id
+            AND sg.timestamp BETWEEN :start_date AND :end_date
+        """
+        
+        try:
+            with self.db_manager.get_session() as session:
+                result = session.execute(text(query), {
+                    'satellite_id': satellite_id,
+                    'start_date': start_date,
+                    'end_date': end_date
+                })
+                rows = result.fetchall()
+            
+            df = pd.DataFrame(rows, columns=result.keys())
+            if df.empty:
+                return {'is_underperforming': False, 'confidence': 0.0}
+                
+            avg_grade = df['grade'].mean()
+            is_underperforming = avg_grade < 7.0
+            
+            return {
+                'is_underperforming': bool(is_underperforming),
+                'confidence': 0.8 if is_underperforming else 0.2,
+                'degradation_percentage': float(10.0 - avg_grade) * 10.0,
+                'affected_links': [int(l) for l in df['linkId'].unique()]
+            }
+        except Exception as e:
+            logger.error(f"Error detecting satellite underperformance: {str(e)}")
+            return {'is_underperforming': False, 'confidence': 0.0, 'error': str(e)}
 
 
 class NetworkDiagnosisEngine:

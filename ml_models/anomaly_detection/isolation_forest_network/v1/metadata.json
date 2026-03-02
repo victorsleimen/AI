@@ -1,0 +1,11 @@
+{
+    "model_name": "isolation_forest_network",
+    "version": "1.0.0",
+    "model_type": "IsolationForest",
+    "training_date": "2026-02-19T15:35:45.434185",
+    "description": "Core anomaly detection model for network degradation.",
+    "hyperparameters": {},
+    "metrics": {
+        "n_samples": 2418
+    }
+}

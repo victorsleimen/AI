@@ -57,8 +57,8 @@ class Settings(BaseSettings):
     mongo_auth_mechanism: str = "SCRAM-SHA-1"
 
     # Database pool configuration
-    db_pool_size: int = 5
-    db_max_overflow: int = 10
+    db_pool_size: int = 10  # Increased from 5 for better concurrency
+    db_max_overflow: int = 20  # Increased from 10 for peak loads
     db_pool_timeout: int = 30
     db_pool_recycle: int = 3600
     db_pool_pre_ping: bool = True

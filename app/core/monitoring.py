@@ -490,9 +490,23 @@ def get_system_status() -> Dict[str, Any]:
     Returns:
         Dictionary with system status
     """
+    # Run all health checks
+    health_results = health_checker.run_all_checks()
+    
+    # Add ML model health check
+    ml_health = _check_ml_models()
+    health_results['checks']['ml_models'] = ml_health
+    
+    # Determine overall status
+    overall_healthy = all(
+        check.get('status') == 'healthy' 
+        for check in health_results.get('checks', {}).values()
+    )
+    health_results['status'] = 'healthy' if overall_healthy else 'degraded'
+    
     return {
         'timestamp': time.time(),
-        'health': health_checker.run_all_checks(),
+        'health': health_results,
         'metrics': metrics_collector.get_all_metrics(),
         'recent_alerts': [
             {
@@ -503,5 +517,33 @@ def get_system_status() -> Dict[str, Any]:
                 'resolved': a.resolved
             }
             for a in alert_manager.get_alerts(limit=10)
-        ]
+        ],
+        'version': '2.0.0'
     }
+
+
+def _check_ml_models() -> Dict[str, Any]:
+    """
+    Internal function to check ML model availability.
+    
+    Returns:
+        Dictionary with ML model health status
+    """
+    try:
+        from app.services.model_management import ModelManager
+        
+        manager = ModelManager()
+        available_models = manager.list_models()
+        
+        return {
+            'status': 'healthy' if available_models else 'warning',
+            'models_available': list(available_models.keys()),
+            'model_details': available_models,
+            'timestamp': time.time()
+        }
+    except Exception as e:
+        return {
+            'status': 'error',
+            'error': str(e),
+            'timestamp': time.time()
+        }

@@ -69,4 +69,4 @@ class SiteGrades(Base):
     performance = Column(Float)
     congestion = Column(Float)
     latency = Column(Float)
-    grade = Column(String)
+    grade = Column(Float)

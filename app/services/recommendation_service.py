@@ -20,6 +20,7 @@ from loguru import logger
 
 from app.core.database import DatabaseManager
 from app.core.config import settings
+from app.services.model_management import ModelManager
 
 
 class RecommendationPriority(str, Enum):
@@ -69,6 +70,17 @@ class RecommendationEngine:
             pool_recycle=settings.db_pool_recycle,
             pool_pre_ping=settings.db_pool_pre_ping
         )
+        
+        self.model_manager = ModelManager()
+        self.model, _ = self.model_manager.load_model(
+            "gb_recommendation", "recommendations"
+        )
+        self.scaler, _ = self.model_manager.load_model(
+            "recommendation_scaler", "recommendations"
+        )
+        
+        if self.model is None:
+            logger.warning("Recommendation model not found, using rule-based approach")
     
     def _get_priority(self, grade: float, confidence: float) -> RecommendationPriority:
         """Determine priority based on grade and confidence."""
@@ -99,12 +111,12 @@ class RecommendationEngine:
                 sg.performance,
                 sg.congestion,
                 sg.latency,
-                sg.ibDegradation as ib_degradation,
-                sg.obDegradation as ob_degradation,
-                sg.ibInstability as ib_instability,
-                sg.obInstability as ob_instability,
-                sg.upTime as up_time,
-                sg.grade::float as grade,
+                sg."ibDegradation" as ib_degradation,
+                sg."obDegradation" as ob_degradation,
+                sg."ibInstability" as ib_instability,
+                sg."obInstability" as ob_instability,
+                sg."upTime" as up_time,
+                sg.grade,
                 e."networkId" as network_id,
                 e."networkName" as network_name,
                 e."siteName" as site_name
@@ -148,9 +160,9 @@ class RecommendationEngine:
         """
         Generate recommendations for links needing optimization.
         
-        Uses rule-based approach (simulating the ML model from notebook):
-        - Grade < 7.0 -> needs recommendation
-        - Priority based on grade level and confidence
+        Uses ML model for prediction with rule-based fallback:
+        - Model predicts probability of needing recommendation
+        - Grade < 7.0 fallback
         """
         df = self.get_recommendation_data(network_id, customer_id)
         
@@ -161,17 +173,47 @@ class RecommendationEngine:
         # Aggregate by link (get latest values)
         latest_data = df.groupby('link_id').first().reset_index()
         
+        # Prepare features for ML model if available
+        feature_cols = [
+            'grade', 'availability', 'performance', 'congestion', 
+            'latency', 'ib_degradation', 'ob_degradation'
+        ]
+        
         recommendations = []
         
         for _, row in latest_data.iterrows():
             grade = row.get('grade', 10.0)
             
-            # Skip if grade is good
-            if pd.isna(grade) or grade >= self.GRADE_THRESHOLD:
+            # ML prediction
+            needs_recommendation = False
+            confidence = 0.5
+            
+            if self.model and self.scaler:
+                try:
+                    # Prepare input vector
+                    X = row[feature_cols].fillna(0).values.reshape(1, -1)
+                    X_scaled = self.scaler.transform(X)
+                    
+                    # Predict probability of needing recommendation
+                    prob = self.model.predict_proba(X_scaled)[0][1]
+                    needs_recommendation = prob > 0.5
+                    confidence = float(prob) if needs_recommendation else float(1.0 - prob)
+                except Exception as e:
+                    logger.error(f"ML Prediction failed for link {row['link_id']}: {str(e)}")
+                    # Fallback to rules
+                    needs_recommendation = grade < self.GRADE_THRESHOLD
+                    confidence = 0.6
+            else:
+                # Rule-based fallback (model not available)
+                needs_recommendation = grade < self.GRADE_THRESHOLD
+                confidence = 0.8 if needs_recommendation else 0.5
+            
+            # Skip if doesn't need recommendation or grade is already good
+            if not needs_recommendation and grade >= self.GRADE_THRESHOLD:
                 continue
             
             # Determine priority
-            priority = self._get_priority(grade, 0.8)  # Using default confidence
+            priority = self._get_priority(grade, confidence)
             
             # Skip if below minimum priority
             priority_order = [RecommendationPriority.LOW, RecommendationPriority.MEDIUM, 
@@ -183,8 +225,11 @@ class RecommendationEngine:
             reasons = []
             if grade < self.CRITICAL_GRADE:
                 reasons.append(f"Critical grade: {grade:.1f}")
-            else:
+            elif grade < self.GRADE_THRESHOLD:
                 reasons.append(f"Below threshold grade: {grade:.1f}")
+            
+            if needs_recommendation and not (grade < self.GRADE_THRESHOLD):
+                reasons.append(f"ML model identified optimization potential (confidence: {confidence:.0%})")
             
             if row.get('availability', 1.0) < settings.availability_threshold:
                 reasons.append(f"Low availability: {row['availability']:.1%}")
@@ -211,7 +256,7 @@ class RecommendationEngine:
                 network_name=str(row.get('network_name', 'Unknown')),
                 current_grade=float(grade),
                 needs_recommendation=True,
-                confidence=0.8,
+                confidence=confidence,
                 priority=priority,
                 reasons=reasons,
                 recommended_actions=actions
