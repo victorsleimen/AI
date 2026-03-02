@@ -25,43 +25,23 @@ import asyncio
 import time
 from typing import List, Dict, Any, Optional
 from datetime import datetime, timedelta
-from contextlib import asynccontextmanager
 
-from sqlalchemy import create_engine, text
+from sqlalchemy import text
 from sqlalchemy.orm import sessionmaker
 from loguru import logger
-from prefect import task, flow, get_run_logger
+from prefect import task, flow
 from prefect.tasks import task_input_hash
-from prefect.concurrency.sync import concurrency
 
 from app.core.config import settings
 from app.models.models import Entities, KPIs, Base
-from app.core.database import DatabaseManager
+from app.pipelines.base import get_target_db_manager, get_target_engine
 from app.core.exceptions import APIException, DatabaseException, ErrorCode, PipelineException
 
 
-# Initialize SQLAlchemy engine and session with connection pooling
-target_database_url = settings.target_database_url
-engine = create_engine(
-    target_database_url,
-    pool_size=settings.db_pool_size,
-    max_overflow=settings.db_max_overflow,
-    pool_timeout=settings.db_pool_timeout,
-    pool_recycle=settings.db_pool_recycle,
-    pool_pre_ping=settings.db_pool_pre_ping
-)
+# Get shared database manager and engine
+db_manager = get_target_db_manager()
+engine = get_target_engine()
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
-
-# Initialize database manager (using singleton pattern)
-db_manager = DatabaseManager.get_instance(
-    "kpis_target",
-    database_url=target_database_url,
-    pool_size=settings.db_pool_size,
-    max_overflow=settings.db_max_overflow,
-    pool_timeout=settings.db_pool_timeout,
-    pool_recycle=settings.db_pool_recycle,
-    pool_pre_ping=settings.db_pool_pre_ping
-)
 
 
 class RateLimiter:

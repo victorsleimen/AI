@@ -24,37 +24,23 @@ from datetime import timedelta
 
 from sqlalchemy import text
 from loguru import logger
-from prefect import task, flow, get_run_logger
+from prefect import task, flow
 from prefect.tasks import task_input_hash
-from prefect.states import Completed, Failed
+
 
 from app.core.config import settings
 from app.core.queries import entities_qry
 from app.models.models import Entities, Base
-from app.core.database import DatabaseManager
+from app.pipelines.base import (
+    get_source_db_manager,
+    get_target_db_manager
+)
 from app.core.exceptions import DatabaseException, PipelineException
 
 
-# Initialize database managers with connection pooling (using singleton pattern)
-source_db_manager = DatabaseManager.get_instance(
-    "entities_source",
-    database_url=settings.source_database_url,
-    pool_size=settings.db_pool_size,
-    max_overflow=settings.db_max_overflow,
-    pool_timeout=settings.db_pool_timeout,
-    pool_recycle=settings.db_pool_recycle,
-    pool_pre_ping=settings.db_pool_pre_ping
-)
-
-target_db_manager = DatabaseManager.get_instance(
-    "entities_target",
-    database_url=settings.target_database_url,
-    pool_size=settings.db_pool_size,
-    max_overflow=settings.db_max_overflow,
-    pool_timeout=settings.db_pool_timeout,
-    pool_recycle=settings.db_pool_recycle,
-    pool_pre_ping=settings.db_pool_pre_ping
-)
+# Get shared database managers
+source_db_manager = get_source_db_manager()
+target_db_manager = get_target_db_manager()
 
 
 def exponential_backoff(backoff_factor: float = 2.0):
